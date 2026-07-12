@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-OKX 永续合约策略：8 小时涨跌超 7% 反向开单，止盈 6%，止损 5%。
+OKX 永续合约策略：8 小时涨跌超 7% 反向开单，止盈 6%，止损 5%，最长持仓 3 天。
 
 规则：
 - 最近 8 小时内涨幅 >= 7% -> 开空，10 倍杠杆，仓位 = 账户余额的 2/3（名义价值）
 - 最近 8 小时内跌幅 >= 7% -> 开多，10 倍杠杆，仓位 = 账户余额的 2/3
 - 止盈 6%，止损 5%（按开仓价计算）
+- 持仓超过 3 天强制平仓
 
 依赖：.env 配置 OKX_API_KEY / OKX_SECRET_KEY / OKX_PASSPHRASE，pip install python-okx python-dotenv
 """
@@ -228,7 +229,21 @@ LEVERAGE = 10
 BALANCE_RATIO = 2 / 3
 TP_PCT = 6.0
 SL_PCT = 5.0
+MAX_HOLD_DAYS = 3
+MAX_HOLD_SEC = MAX_HOLD_DAYS * 24 * 60 * 60
 CHECK_INTERVAL_SEC = 90
+
+
+def get_position_hold_seconds(pos: Dict) -> Optional[float]:
+    """从 OKX 持仓数据解析持仓时长（秒），优先使用 cTime（开仓时间）。"""
+    ts_ms = pos.get("cTime") or pos.get("uTime")
+    if not ts_ms:
+        return None
+    try:
+        open_ts = int(ts_ms) / 1000.0
+        return time.time() - open_ts
+    except (TypeError, ValueError):
+        return None
 
 
 def notional_to_contracts(notional_usdt: float, price: float, ct_val: float) -> float:
@@ -292,7 +307,12 @@ def _run_once_for_symbol(inst_id: str, balance: float, margin: float, notional: 
                 log(f"🛑 [{inst_id}] 空单止损: 当前 {mark_px:.4f} >= SL {sl_px:.4f}")
                 close_position_market(inst_id, "buy", pos_sz)
                 return
-        # 持仓详情（可选：打一条带 inst_id 的汇总）
+        hold_sec = get_position_hold_seconds(pos)
+        if hold_sec is not None and hold_sec >= MAX_HOLD_SEC:
+            hold_days = hold_sec / 86400
+            log(f"⏰ [{inst_id}] 持仓超过 {MAX_HOLD_DAYS} 天 ({hold_days:.1f} 天)，强制平仓")
+            close_position_market(inst_id, "sell" if pos_side == "long" else "buy", pos_sz)
+            return
         return
 
     # 无持仓：8H 内 15m K 线比较，任一周期满足 ±7% 即触发
@@ -347,7 +367,7 @@ def main():
     except Exception as e:
         log(f"初始化失败: {e}")
         return
-    log(f"OKX 合约策略启动：多币种 {INST_IDS}，8H 涨跌超 7% 反向开单，止盈 6%，止损 5%")
+    log(f"OKX 合约策略启动：多币种 {INST_IDS}，8H 涨跌超 7% 反向开单，止盈 6%，止损 5%，最长持仓 {MAX_HOLD_DAYS} 天")
     while True:
         try:
             run_once()

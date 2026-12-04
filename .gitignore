@@ -37,3 +37,5 @@ types/components.d.ts
 types/auto-imports.d.ts
 .eslintrc-auto-import.json
 src/router/dynamicRoute.tspnpm-lock.yaml
+__pycache__/
+*.pyc

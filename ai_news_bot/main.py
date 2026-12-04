@@ -1,0 +1,696 @@
+# -*- coding: utf-8 -*-
+"""
+AI 新闻驱动交易机器人 —— 主循环。
+
+调度逻辑（混合模式）：
+1. 刷新监控池（按 UNIVERSE_REFRESH_HOURS 缓存）
+2. 抓取新闻 -> 去重 -> 归类到币种
+3. 对有未处理新新闻的币种调用 AI 分析 -> 风控 -> 开仓
+4. 已有持仓：检查保护单是否存活、到点让 AI 复查、超时强平
+
+用法：
+    # 方式一（推荐，模块方式）
+    python3 -m ai_news_bot.main
+
+    # 方式二（直接运行脚本，自动处理包路径）
+    python3 ai_news_bot/main.py
+"""
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
+
+# 直接以脚本方式运行时（python3 ai_news_bot/main.py），包内相对导入会失败，
+# 因此先把项目根目录加入 sys.path 并把当前包注册到 sys.modules，再走绝对导入。
+if __package__ in (None, ""):
+    _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _PROJECT_ROOT not in sys.path:
+        sys.path.insert(0, _PROJECT_ROOT)
+    __package__ = "ai_news_bot"
+
+from binance.client import Client
+
+from ai_news_bot import config
+from ai_news_bot.analyzer import (
+    AISignal,
+    analyze_news,
+    prescreen_macro_news,
+    recheck_position,
+)
+from ai_news_bot.announcement import AnnouncementFetcher
+from ai_news_bot.llm_client import DeepSeekClient
+from ai_news_bot.logging_setup import log, setup as setup_logging
+from ai_news_bot.market_data import MarketDataService
+from ai_news_bot.news_source import NewsFetcher, NewsItem
+from ai_news_bot.risk import RiskManager
+from ai_news_bot.state import Position, StateStore
+from ai_news_bot.trade_log import TradeLogger, refresh_report
+from ai_news_bot.trader import Trader
+from ai_news_bot.universe import Universe
+
+
+class NewsTradingBot:
+    """AI 新闻驱动交易机器人主控。"""
+
+    def __init__(self):
+        self.client: Optional[Client] = None
+        self.trader: Optional[Trader] = None
+        self.universe: Optional[Universe] = None
+        self.fetcher = NewsFetcher()
+        self.announcement = AnnouncementFetcher()
+        self.market_data: Optional[MarketDataService] = None
+        self.llm: Optional[DeepSeekClient] = None
+        self.store = StateStore()
+        self.risk = RiskManager(self.store)
+        self.trade_log = TradeLogger()
+
+    # ---------------- 初始化 ----------------
+    def init(self):
+        """初始化各组件。"""
+        config.validate()
+        setup_logging(config.LOG_FILE_PATH)
+
+        self.client = Client(
+            api_key=config.BINANCE_API_KEY,
+            api_secret=config.BINANCE_API_SECRET,
+            testnet=config.BINANCE_TESTNET,
+        )
+        self.trader = Trader(self.client)
+        self.universe = Universe(self.client)
+        self.market_data = MarketDataService(self.client)
+        self.llm = DeepSeekClient()
+
+        # 记录初始余额用于计算单日亏损比例
+        balance = self.trader.get_balance()
+        if balance > 0 and self.store.state.initial_balance <= 0:
+            self.store.state.initial_balance = balance
+            log(f"记录初始余额: {balance:.2f} USDT")
+
+        log(
+            f"AI 新闻机器人初始化完成 | 模式={'测试网' if config.BINANCE_TESTNET else '实盘'} "
+            f"| 模型={config.DEEPSEEK_MODEL} | 杠杆={config.AI_LEVERAGE}x "
+            f"| 仓位比例={config.AI_POSITION_RATIO} "
+            f"| 行情验证={'开启' if config.MARKET_VALIDATION_ENABLED else '关闭'}"
+        )
+
+    # ---------------- 宏观消息预筛 ----------------
+    def _macro_base_asset(self) -> str:
+        """宏观信号的标的基础币（默认 BTC）。"""
+        symbol = config.MACRO_TRADE_SYMBOL.upper()
+        return symbol[:-4] if symbol.endswith("USDT") else symbol
+
+    def prescreen_macro(self, macro_news: List[NewsItem]) -> List[NewsItem]:
+        """
+        对宏观新闻做 AI 预筛，返回对币圈有实质影响的条目。
+
+        只对未处理过的新宏观新闻调用 AI，避免每轮重复消耗。
+        预筛失败时保守返回空列表（宁可漏单不可乱单）。
+        """
+        if not macro_news or self.llm is None:
+            return []
+
+        # 只处理未见过的新宏观新闻
+        fresh = [n for n in macro_news if not self.store.is_news_processed(n.fingerprint)]
+        if not fresh:
+            return []
+
+        try:
+            relevant = prescreen_macro_news(self.llm, fresh)
+        except Exception as e:
+            log(f"宏观消息预筛异常: {e}")
+            self.trade_log.record_error("prescreen_macro", str(e))
+            return []
+
+        # 预筛完成后才标记已处理：被筛掉的新闻下次仍可重新评估
+        for item in fresh:
+            self.store.mark_news_processed(item.fingerprint)
+
+        # 记录 AI 成本
+        if relevant:
+            cost = relevant[0].cost
+            self.store.state.ai_call_count += 1
+            self.store.state.ai_total_cost += cost
+
+        kept = [m.news_item for m in relevant]
+        if kept:
+            self.trade_log.record_news(config.MACRO_TRADE_SYMBOL, kept)
+        return kept
+
+    # ---------------- 新闻驱动的开仓 ----------------
+    def handle_news_signals(self, news_by_symbol: Dict[str, List[NewsItem]]):
+        """对每个有未处理新新闻的币种调用 AI 并尝试开仓。"""
+        if self.llm is None or self.trader is None or self.universe is None:
+            return
+
+        for base_asset, items in news_by_symbol.items():
+            if not items:
+                continue
+            # 只处理监控池内的币种；宏观标的是例外（BTC 等主流币恒定可交易）
+            symbol = self.universe.symbol_for_base(base_asset)
+            is_macro_target = base_asset.upper() == self._macro_base_asset()
+            if not symbol and is_macro_target:
+                symbol = config.MACRO_TRADE_SYMBOL.upper()
+                log(f"宏观标的 {symbol} 不在监控池内，仍按固定标的处理")
+            if not symbol:
+                continue
+            # 已持仓的币种不再开新仓
+            if symbol in self.store.state.positions:
+                continue
+
+            # 宏观新闻已在预筛阶段标记为已处理，本轮直接参与分析；
+            # 个股新闻需要按「未处理过」过滤
+            macro_items = [i for i in items if i.is_macro]
+            symbol_items = [i for i in items if not i.is_macro]
+            fresh_items = [
+                i for i in symbol_items
+                if not self.store.is_news_processed(i.fingerprint)
+            ]
+            if not fresh_items and not macro_items:
+                continue
+
+            # 标记个股新闻为已处理，避免重复分析同一批新闻
+            for item in fresh_items:
+                self.store.mark_news_processed(item.fingerprint)
+
+            analyze_items = fresh_items + macro_items
+            analyze_items.sort(key=lambda x: x.published_at, reverse=True)
+
+            # 记录新闻到流水
+            self.trade_log.record_news(symbol, analyze_items)
+
+            market = self.universe.get_market(symbol)
+            signal = analyze_news(self.llm, symbol, analyze_items, market)
+
+            # 记录 AI 判断到流水
+            self.trade_log.record_signal(signal)
+
+            # 记录 AI 成本
+            self.store.state.ai_call_count += 1
+            self.store.state.ai_total_cost += signal.cost
+
+            if not signal.is_tradeable:
+                log(f"[{symbol}] 观望：{signal.reasoning}")
+                self.trade_log.record_risk_reject(symbol, f"观望：{signal.reasoning}", signal.to_dict())
+                continue
+
+            self.try_open_position(symbol, signal)
+
+    def try_open_position(self, symbol: str, signal: AISignal):
+        """风控 + 行情验证通过后开仓并挂止盈止损。"""
+        if self.trader is None or self.risk is None:
+            return
+
+        balance = self.trader.get_balance()
+        decision = self.risk.check_open(signal, balance)
+        if not decision.allowed:
+            log(f"[{symbol}] 风控拒绝：{decision.reason}")
+            self.trade_log.record_risk_reject(symbol, decision.reason, signal.to_dict())
+            return
+
+        # ---- 行情验证（硬性拦截）----
+        # 新闻面只是候选，盘面是裁判：条件不满足则拒绝开仓
+        if config.MARKET_VALIDATION_ENABLED and self.market_data is not None:
+            snap = self.market_data.validate(symbol, signal.action)
+            if not snap.passed:
+                reason = "、".join(snap.failed)
+                log(f"[{symbol}] 行情验证未通过，拒绝开仓：{reason}")
+                self.trade_log.record_market_reject(symbol, reason, snap.to_dict())
+                return
+
+        price = self.trader.get_mark_price(symbol)
+        if price <= 0:
+            log(f"[{symbol}] 无法获取价格，跳过开仓")
+            return
+
+        # 按风控给出的仓位比例计算数量
+        margin = balance * decision.position_ratio
+        notional = margin * config.AI_LEVERAGE
+        qty = self.trader.round_qty(symbol, notional / price)
+        if qty <= 0:
+            log(f"[{symbol}] 计算数量不足最小下单量，跳过开仓")
+            return
+
+        side = "BUY" if signal.action == "LONG" else "SELL"
+        pos_side = "long" if signal.action == "LONG" else "short"
+
+        log(
+            f"🚀 [{symbol}] 开{('多' if pos_side == 'long' else '空')}下单 | "
+            f"置信度={signal.confidence:.2f} 情绪={signal.sentiment} 风险={signal.risk_level} | "
+            f"保证金≈{margin:.2f} USDT x{config.AI_LEVERAGE}倍 -> 名义≈{notional:.2f} USDT 数量={qty}"
+        )
+        log(f"    依据: {signal.reasoning}")
+
+        self.trader.setup_leverage(symbol, config.AI_LEVERAGE)
+        resp = self.trader.open_position(symbol, side, qty)
+        if resp is None:
+            log(f"[{symbol}] 开仓失败")
+            return
+
+        # 以实际成交价为准计算止盈止损
+        entry_price = float(resp.get("avgPrice") or 0) or price
+        if entry_price <= 0:
+            entry_price = price
+
+        stop_price, tp_price = self.trader.compute_stop_take_profit(
+            pos_side, entry_price, signal.take_profit_pct, signal.stop_loss_pct
+        )
+
+        # 交易所端保护单（优先）；失败则降级为本地监控
+        close_side = "SELL" if pos_side == "long" else "BUY"
+        sl_id = self.trader.place_stop_loss(symbol, close_side, stop_price, qty)
+        tp_id = self.trader.place_take_profit(symbol, close_side, tp_price, qty)
+
+        position = Position(
+            symbol=symbol,
+            side=pos_side,
+            entry_price=entry_price,
+            quantity=qty,
+            leverage=config.AI_LEVERAGE,
+            open_time=datetime.now(timezone.utc).isoformat(),
+            confidence=signal.confidence,
+            reasoning=signal.reasoning,
+            ai_stop_price=stop_price,
+            ai_tp_price=tp_price,
+            sl_order_id=sl_id,
+            tp_order_id=tp_id,
+            ai_holding_hours=signal.holding_hours,
+        )
+        # 未挂上交易所端保护单时，记录本地监控价位
+        if sl_id is None:
+            position.local_stop_price = stop_price
+        if tp_id is None:
+            position.local_tp_price = tp_price
+
+        self.store.add_position(position)
+        self.risk.record_open(symbol)
+        log(
+            f"✅ [{symbol}] 持仓建立 | 入场价={entry_price} 止损={stop_price} 止盈={tp_price} "
+            f"| 保护单: {'交易所端' if sl_id and tp_id else '本地降级监控'}"
+        )
+        self.trade_log.record_open(
+            symbol,
+            {
+                "side": pos_side,
+                "entry_price": entry_price,
+                "quantity": qty,
+                "leverage": config.AI_LEVERAGE,
+                "margin": round(margin, 2),
+                "notional": round(notional, 2),
+                "stop_price": stop_price,
+                "take_profit_price": tp_price,
+                "sl_order_id": sl_id,
+                "tp_order_id": tp_id,
+                "confidence": signal.confidence,
+                "impact": signal.impact,
+                "credibility": signal.credibility,
+                "timeliness": signal.timeliness,
+                "news_type": signal.news_type,
+                "driver": signal.driver,
+                "reasoning": signal.reasoning,
+                "order_id": resp.get("orderId"),
+            },
+        )
+
+    # ---------------- 持仓管理 ----------------
+    def manage_positions(self, news_by_symbol: Dict[str, List[NewsItem]]):
+        """检查持仓：保护单存活、本地 TP/SL、超时强平、AI 复查。"""
+        if self.trader is None:
+            return
+
+        for symbol in list(self.store.state.positions.keys()):
+            pos = self.store.get_position(symbol)
+            if pos is None:
+                continue
+            try:
+                self.manage_single_position(pos, news_by_symbol)
+            except Exception as e:
+                log(f"[{symbol}] 持仓管理异常: {e}")
+
+    def manage_single_position(self, pos: Position, news_by_symbol: Dict[str, List[NewsItem]]):
+        """单个持仓的完整检查。"""
+        # 实际持仓可能已被手工平掉
+        actual = self.trader.get_position(pos.symbol)
+        if actual is None:
+            log(f"[{pos.symbol}] 交易所已无持仓，清理本地状态")
+            self.trader.cancel_all_algo_orders(pos.symbol)
+            self.store.remove_position(pos.symbol)
+            return
+
+        pos_raw = float(actual.get("positionAmt", 0))
+        current_qty = abs(pos_raw)
+        if current_qty <= 0:
+            self.store.remove_position(pos.symbol)
+            return
+
+        entry_price = float(actual.get("entryPrice", 0)) or pos.entry_price
+        mark_price = self.trader.get_mark_price(pos.symbol)
+        if mark_price <= 0:
+            return
+
+        # 1. 检查交易所端保护单是否还在
+        self.ensure_protection_orders(pos, actual, current_qty)
+
+        # 2. 本地降级模式：手动检查止盈止损
+        if pos.local_stop_price or pos.local_tp_price:
+            self.check_local_tpsl(pos, current_qty, mark_price)
+
+        # 3. 超时强平
+        open_time = pos.open_time
+        try:
+            opened = datetime.fromisoformat(open_time)
+            if opened.tzinfo is None:
+                opened = opened.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            opened = datetime.now(timezone.utc)
+
+        hold_hours = (datetime.now(timezone.utc) - opened).total_seconds() / 3600
+        # 持仓上限取 AI 建议时长与全局上限中的较小者
+        max_hold = min(
+            float(pos.ai_holding_hours or config.AI_MAX_HOLD_HOURS),
+            float(config.AI_MAX_HOLD_HOURS),
+        )
+        if hold_hours >= max_hold:
+            log(f"⏰ [{pos.symbol}] 持仓 {hold_hours:.1f} 小时，超过上限 {max_hold:.1f} 小时，强制平仓")
+            self.close_position(pos, current_qty, reason="超时强平")
+            return
+
+        # 4. AI 复查
+        self.maybe_recheck_with_ai(pos, news_by_symbol, current_qty, mark_price, entry_price)
+
+    def ensure_protection_orders(self, pos: Position, actual: Dict, qty: float):
+        """确保止盈止损保护单仍然存在，不存在则重新挂上。"""
+        try:
+            open_algo = self.trader.get_open_algo_orders(pos.symbol)
+        except Exception:
+            return
+
+        alive_ids = set()
+        for o in open_algo:
+            oid = o.get("algoId") or o.get("orderId")
+            if oid is not None:
+                alive_ids.add(oid)
+
+        entry_price = float(actual.get("entryPrice", 0)) or pos.entry_price
+        close_side = "SELL" if pos.side == "long" else "BUY"
+
+        # 止损单丢失则重挂
+        if pos.sl_order_id and pos.sl_order_id not in alive_ids:
+            log(f"[{pos.symbol}] 止损单已失效，重新挂上")
+            pos.sl_order_id = self.trader.place_stop_loss(
+                pos.symbol, close_side, pos.ai_stop_price, qty
+            )
+            if pos.sl_order_id is None:
+                pos.local_stop_price = pos.ai_stop_price
+        elif not pos.sl_order_id:
+            pos.sl_order_id = self.trader.place_stop_loss(
+                pos.symbol, close_side, pos.ai_stop_price, qty
+            )
+            if pos.sl_order_id is None:
+                pos.local_stop_price = pos.ai_stop_price
+
+        # 止盈单丢失则重挂
+        if pos.tp_order_id and pos.tp_order_id not in alive_ids:
+            log(f"[{pos.symbol}] 止盈单已失效，重新挂上")
+            pos.tp_order_id = self.trader.place_take_profit(
+                pos.symbol, close_side, pos.ai_tp_price, qty
+            )
+            if pos.tp_order_id is None:
+                pos.local_tp_price = pos.ai_tp_price
+        elif not pos.tp_order_id:
+            pos.tp_order_id = self.trader.place_take_profit(
+                pos.symbol, close_side, pos.ai_tp_price, qty
+            )
+            if pos.tp_order_id is None:
+                pos.local_tp_price = pos.ai_tp_price
+
+    def check_local_tpsl(self, pos: Position, qty: float, mark_price: float):
+        """本地降级模式下的止盈止损检查。"""
+        if pos.side == "long":
+            if pos.local_stop_price and mark_price <= pos.local_stop_price:
+                log(f"🛑 [{pos.symbol}] 本地止损触发: {mark_price} <= {pos.local_stop_price}")
+                self.close_position(pos, qty, reason="止损", was_stop_loss=True)
+                return
+            if pos.local_tp_price and mark_price >= pos.local_tp_price:
+                log(f"🎯 [{pos.symbol}] 本地止盈触发: {mark_price} >= {pos.local_tp_price}")
+                self.close_position(pos, qty, reason="止盈")
+                return
+        else:
+            if pos.local_stop_price and mark_price >= pos.local_stop_price:
+                log(f"🛑 [{pos.symbol}] 本地止损触发: {mark_price} >= {pos.local_stop_price}")
+                self.close_position(pos, qty, reason="止损", was_stop_loss=True)
+                return
+            if pos.local_tp_price and mark_price <= pos.local_tp_price:
+                log(f"🎯 [{pos.symbol}] 本地止盈触发: {mark_price} <= {pos.local_tp_price}")
+                self.close_position(pos, qty, reason="止盈")
+                return
+
+    def maybe_recheck_with_ai(
+        self,
+        pos: Position,
+        news_by_symbol: Dict[str, List[NewsItem]],
+        qty: float,
+        mark_price: float,
+        entry_price: float,
+    ):
+        """到点就让 AI 复查持仓逻辑是否反转。"""
+        if self.llm is None or self.universe is None:
+            return
+
+        now = datetime.now(timezone.utc)
+        last_recheck = None
+        if pos.last_recheck:
+            try:
+                last_recheck = datetime.fromisoformat(pos.last_recheck)
+                if last_recheck.tzinfo is None:
+                    last_recheck = last_recheck.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                last_recheck = None
+
+        if last_recheck is not None:
+            elapsed_min = (now - last_recheck).total_seconds() / 60
+            if elapsed_min < config.AI_RECHECK_INTERVAL_MIN:
+                return
+
+        base_asset = pos.symbol[:-4]
+        items = news_by_symbol.get(base_asset, [])
+        if not items:
+            return
+
+        decision = recheck_position(
+            self.llm,
+            pos.symbol,
+            pos.side,
+            entry_price,
+            mark_price,
+            pos.ai_stop_price,
+            pos.ai_tp_price,
+            items,
+        )
+        self.store.state.ai_call_count += 1
+        self.store.state.ai_total_cost += decision.cost
+        pos.last_recheck = now.isoformat()
+
+        if decision.should_close:
+            log(f"🔄 [{pos.symbol}] AI 判定持仓逻辑已反转，平仓")
+            self.trade_log.record(
+                "info",
+                pos.symbol,
+                {
+                    "event": "recheck",
+                    "should_close": True,
+                    "confidence": decision.confidence,
+                    "reasoning": decision.reasoning,
+                },
+                f"AI 复查反转: {decision.reasoning}",
+            )
+            self.close_position(pos, qty, reason="AI 复查反转")
+        else:
+            log(f"[{pos.symbol}] AI 复查维持持仓")
+            self.trade_log.record(
+                "info",
+                pos.symbol,
+                {
+                    "event": "recheck",
+                    "should_close": False,
+                    "confidence": decision.confidence,
+                    "reasoning": decision.reasoning,
+                },
+                f"AI 复查维持: {decision.reasoning}",
+            )
+
+    def close_position(self, pos: Position, qty: float, reason: str = "", was_stop_loss: bool = False):
+        """平仓并清理状态。"""
+        if self.trader is None:
+            return
+        side = "SELL" if pos.side == "long" else "BUY"
+
+        # 先撤掉保护单，避免平仓后残留裸单
+        self.trader.cancel_all_algo_orders(pos.symbol)
+
+        resp = self.trader.close_position(pos.symbol, side, qty)
+        if resp is None:
+            log(f"[{pos.symbol}] 平仓失败，保留持仓状态待下轮重试")
+            return
+
+        # 计算本次盈亏（按成交价估算）
+        avg_price = float(resp.get("avgPrice") or 0)
+        exit_price = avg_price if avg_price > 0 else self.trader.get_mark_price(pos.symbol)
+        pnl = 0.0
+        if exit_price > 0 and pos.entry_price > 0:
+            if pos.side == "long":
+                pnl = (exit_price - pos.entry_price) * qty
+            else:
+                pnl = (pos.entry_price - exit_price) * qty
+            self.risk.record_close(pos.symbol, pnl, was_stop_loss=was_stop_loss)
+            log(
+                f"{'🛑' if was_stop_loss else '📤'} [{pos.symbol}] 平仓完成（{reason}）| "
+                f"入场={pos.entry_price} 出场={exit_price} 盈亏≈{pnl:+.2f} USDT"
+            )
+        else:
+            self.risk.record_close(pos.symbol, 0.0, was_stop_loss=was_stop_loss)
+            log(f"📤 [{pos.symbol}] 平仓完成（{reason}）")
+
+        self.trade_log.record_close(
+            pos.symbol,
+            {
+                "reason": reason,
+                "entry_price": pos.entry_price,
+                "exit_price": exit_price,
+                "quantity": qty,
+                "pnl": round(pnl, 4),
+                "side": pos.side,
+                "was_stop_loss": was_stop_loss,
+                "confidence": pos.confidence,
+                "reasoning": pos.reasoning,
+            },
+        )
+
+        self.store.remove_position(pos.symbol)
+
+    # ---------------- 主循环 ----------------
+    def run_once(self):
+        """执行一轮完整流程。"""
+        if self.universe is None or self.trader is None:
+            return
+
+        # 1. 刷新监控池
+        self.universe.refresh()
+
+        # 2. 抓取新闻并按币种归类（RSS + CryptoPanic + 币安公告）
+        all_news = self.fetcher.fetch_all()
+
+        # 2b. 币安官方公告（上币/下币/合约上线）
+        if config.ANNOUNCEMENT_ENABLED:
+            try:
+                announcements = self.announcement.fetch()
+            except Exception as e:
+                log(f"公告采集异常: {e}")
+                self.trade_log.record_error("announcement", str(e))
+                announcements = []
+            # 公告与新闻去重后合并
+            existing = {n.fingerprint for n in all_news}
+            for ann in announcements:
+                if ann.fingerprint not in existing:
+                    all_news.append(ann)
+                    existing.add(ann.fingerprint)
+
+        news_by_symbol: Dict[str, List[NewsItem]] = {}
+        pool_bases = set(self.universe.get_base_assets())
+        macro_news: List[NewsItem] = []
+        for item in all_news:
+            # 宏观/行业级新闻不含币种代码，单独收集走 AI 预筛
+            if item.is_macro:
+                macro_news.append(item)
+                continue
+            for sym in item.symbols:
+                if sym not in pool_bases:
+                    continue
+                news_by_symbol.setdefault(sym, []).append(item)
+
+        # 按时间倒序，保证最新消息排在前面
+        for items in news_by_symbol.values():
+            items.sort(key=lambda x: x.published_at, reverse=True)
+
+        if news_by_symbol:
+            log(
+                f"本轮命中监控池的新闻: "
+                + ", ".join(f"{k}({len(v)}条)" for k, v in news_by_symbol.items())
+            )
+        else:
+            log("本轮无命中监控池的新鲜新闻")
+
+        # 2c. 宏观消息 AI 预筛：筛出对币圈有实质影响的条目
+        relevant_macro = self.prescreen_macro(macro_news)
+
+        # 2d. 把宏观消息并入宏观标的（默认 BTCUSDT）的新闻集合，一并分析
+        if relevant_macro:
+            macro_base = self._macro_base_asset()
+            macro_items = news_by_symbol.setdefault(macro_base, [])
+            merged = {n.fingerprint for n in macro_items}
+            for item in relevant_macro:
+                if item.fingerprint not in merged:
+                    macro_items.append(item)
+                    merged.add(item.fingerprint)
+            macro_items.sort(key=lambda x: x.published_at, reverse=True)
+            log(
+                f"宏观消息并入 {config.MACRO_TRADE_SYMBOL}: "
+                f"新增 {len(relevant_macro)} 条（该标的共 {len(macro_items)} 条）"
+            )
+
+        # 3. 新闻驱动的开仓
+        self.handle_news_signals(news_by_symbol)
+
+        # 4. 持仓管理
+        self.manage_positions(news_by_symbol)
+
+        # 5. 保存状态
+        self.store.save()
+
+        # 6. 刷新 HTML 监控报告
+        if config.REPORT_ENABLED:
+            path = refresh_report(self.store.state, self.trade_log.records)
+            if path:
+                log(f"监控报告已刷新: {path}")
+
+    def run_forever(self):
+        """主循环。"""
+        log(
+            f"AI 新闻机器人启动 | 轮询间隔 {config.NEWS_POLL_INTERVAL_SEC}s "
+            f"| 最低置信度 {config.AI_MIN_CONFIDENCE} "
+            f"| 最大同时持仓 {config.AI_MAX_CONCURRENT_POSITIONS}"
+        )
+        while True:
+            started = time.time()
+            try:
+                self.run_once()
+            except Exception as e:
+                log(f"本轮异常: {e}")
+                self.trade_log.record_error("run_once", str(e))
+            # 扣除本轮耗时，保证轮询间隔稳定
+            elapsed = time.time() - started
+            time.sleep(max(1.0, config.NEWS_POLL_INTERVAL_SEC - elapsed))
+
+
+def main():
+    bot = NewsTradingBot()
+    try:
+        bot.init()
+    except Exception as e:
+        log(f"初始化失败: {e}")
+        return 1
+
+    try:
+        bot.run_forever()
+    except KeyboardInterrupt:
+        log("收到中断信号，准备退出")
+        bot.store.save()
+    except Exception as e:
+        log(f"主循环异常退出: {e}")
+        bot.store.save()
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -23,6 +23,57 @@ class Trader:
     def __init__(self, client: Client):
         self.client = client
         self._specs: Dict[str, Dict[str, Decimal]] = {}
+        # 账户是否为双向持仓（对冲）模式。
+        # 双向模式下每笔订单必须带 positionSide（BOTH/LONG/SHORT），
+        # 否则币安会报 -4061 "Order's position side does not match user's setting"。
+        self._dual_side: Optional[bool] = None
+        # 账户是否为多资产模式（Multi-Assets Margin）。
+        # 该模式下全仓的 marginType 取值是 CROSSED 而非 CROSS。
+        self._multi_assets: Optional[bool] = None
+        # 最近一次下单失败的错误信息，供上层写入交易流水。
+        self.last_error: str = ""
+
+    # ---------------- 持仓模式 ----------------
+    def get_dual_side_position(self) -> bool:
+        """
+        查询账户是否为双向持仓（对冲）模式。
+
+        缓存结果，避免每笔订单都请求一次。
+        """
+        if self._dual_side is not None:
+            return self._dual_side
+        try:
+            data = self.client.futures_get_position_mode()
+            self._dual_side = bool(data.get("dualSidePosition"))
+            log(f"账户持仓模式: {'双向持仓/对冲模式' if self._dual_side else '单向持仓模式'}")
+        except Exception as e:
+            log(f"查询持仓模式失败，按单向持仓处理: {e}")
+            self._dual_side = False
+        return self._dual_side
+
+    def _position_side_param(self, side: str) -> Optional[str]:
+        """
+        计算下单需要携带的 positionSide 参数。
+
+        双向持仓模式下：
+          - 开多 / 平空 -> LONG
+          - 开空 / 平多 -> SHORT
+        单向持仓模式下返回 None（此时传 positionSide 会报错）。
+        """
+        if not self.get_dual_side_position():
+            return None
+        return "LONG" if side == "BUY" else "SHORT"
+
+    def _close_position_side_param(self, pos_side: str) -> Optional[str]:
+        """
+        计算平仓 / 保护单需要携带的 positionSide 参数。
+
+        pos_side 是持仓方向（long / short），而不是下单的 BUY/SELL 方向。
+        双向持仓模式下，平多要传 LONG，平空要传 SHORT —— 与下单方向相反。
+        """
+        if not self.get_dual_side_position():
+            return None
+        return "LONG" if pos_side == "long" else "SHORT"
 
     # ---------------- 精度 ----------------
     def _load_specs(self):
@@ -104,10 +155,13 @@ class Trader:
     def setup_leverage(self, symbol: str, leverage: int = None):
         """设置全仓模式与杠杆。幂等操作，错误码可忽略。"""
         lever = leverage or config.AI_LEVERAGE
+        margin_type = self.get_cross_margin_type()
         try:
-            self.client.futures_change_margin_type(symbol=symbol, marginType="CROSS")
+            self.client.futures_change_margin_type(symbol=symbol, marginType=margin_type)
         except Exception as e:
             code = getattr(e, "code", None)
+            # -4046 No need to change margin type：已经是该模式，忽略
+            # -4047 No need to change margin type for isolated
             if code not in (-4046, -4047):
                 log(f"设置全仓模式失败(可忽略): {e}")
         try:
@@ -116,6 +170,26 @@ class Trader:
         except Exception as e:
             log(f"设置杠杆失败(可忽略): {e}")
 
+    def get_cross_margin_type(self) -> str:
+        """
+        返回全仓模式下正确的 marginType 取值。
+
+        币安多资产模式（Multi-Assets Margin）下，全仓取值是 CROSSED，
+        而普通单向/对冲持仓模式下是 CROSS。用错会报 -1102。
+        """
+        if self._multi_assets is not None:
+            return "CROSSED" if self._multi_assets else "CROSS"
+        try:
+            data = self.client.futures_get_multi_assets_mode()
+            self._multi_assets = bool(data.get("multiAssetsMargin"))
+            if self._multi_assets:
+                log("账户为多资产模式，全仓取值使用 CROSSED")
+            return "CROSSED" if self._multi_assets else "CROSS"
+        except Exception as e:
+            log(f"查询多资产模式失败，按普通模式使用 CROSS: {e}")
+            self._multi_assets = False
+            return "CROSS"
+
     # ---------------- 下单 ----------------
     def open_position(self, symbol: str, side: str, qty: float) -> Optional[Dict]:
         """
@@ -123,84 +197,126 @@ class Trader:
         返回订单响应，失败返回 None。
         """
         try:
-            resp = self.client.futures_create_order(
-                symbol=symbol,
-                side=side,
-                type="MARKET",
-                quantity=str(qty),
-            )
+            params = {
+                "symbol": symbol,
+                "side": side,
+                "type": "MARKET",
+                "quantity": str(qty),
+            }
+            # 双向持仓模式下必须显式指定 positionSide，否则报 -4061
+            position_side = self._position_side_param(side)
+            if position_side:
+                params["positionSide"] = position_side
+            resp = self.client.futures_create_order(**params)
             log(f"[{symbol}] 开仓成功 {side} 数量={qty} orderId={resp.get('orderId')}")
+            self.last_error = ""
             return resp
         except Exception as e:
+            self.last_error = str(e)
             log(f"[{symbol}] 开仓失败: {e}")
             return None
 
-    def close_position(self, symbol: str, side: str, qty: float) -> Optional[Dict]:
+    def close_position(
+        self, symbol: str, side: str, qty: float, pos_side: str = ""
+    ) -> Optional[Dict]:
         """
         市价平仓。side: 平多用 SELL，平空用 BUY。
+
+        双向持仓模式下必须携带 positionSide 指定要平掉的是多仓还是空仓，
+        且此时不能再传 reduceOnly（币安会报 -1106）。
         """
         try:
-            resp = self.client.futures_create_order(
-                symbol=symbol,
-                side=side,
-                type="MARKET",
-                quantity=str(qty),
-                reduceOnly="true",
+            params = {
+                "symbol": symbol,
+                "side": side,
+                "type": "MARKET",
+                "quantity": str(qty),
+            }
+            position_side = (
+                self._close_position_side_param(pos_side) if pos_side else None
             )
+            if position_side:
+                params["positionSide"] = position_side
+            else:
+                # 单向持仓模式下用 reduceOnly 限定只平不新开
+                params["reduceOnly"] = "true"
+            resp = self.client.futures_create_order(**params)
             log(f"[{symbol}] 平仓成功 {side} 数量={qty} orderId={resp.get('orderId')}")
+            self.last_error = ""
             return resp
         except Exception as e:
+            self.last_error = str(e)
             log(f"[{symbol}] 平仓失败: {e}")
             return None
 
     # ---------------- 止盈止损 ----------------
     def place_stop_loss(
-        self, symbol: str, side: str, stop_price: float, qty: float
+        self, symbol: str, side: str, stop_price: float, qty: float,
+        pos_side: str = "",
     ) -> Optional[int]:
         """
         挂交易所端止损单（STOP_MARKET）。side 为平仓方向。
         返回 algoId，失败返回 None。
         """
         try:
-            resp = self.client.futures_create_algo_order(
-                algoType="CONDITIONAL",
-                symbol=symbol,
-                side=side,
-                type="STOP_MARKET",
-                quantity=str(qty),
-                triggerPrice=str(stop_price),
-                workingType="MARK_PRICE",
-                reduceOnly="true",
+            params = {
+                "algoType": "CONDITIONAL",
+                "symbol": symbol,
+                "side": side,
+                "type": "STOP_MARKET",
+                "quantity": str(qty),
+                "triggerPrice": str(stop_price),
+                "workingType": "MARK_PRICE",
+            }
+            position_side = (
+                self._close_position_side_param(pos_side) if pos_side else None
             )
+            if position_side:
+                params["positionSide"] = position_side
+            else:
+                params["reduceOnly"] = "true"
+            resp = self.client.futures_create_algo_order(**params)
             algo_id = resp.get("algoId") or resp.get("orderId")
             log(f"[{symbol}] 止损单已挂: {stop_price} (algoId={algo_id})")
+            self.last_error = ""
             return algo_id
         except Exception as e:
+            self.last_error = str(e)
             log(f"[{symbol}] 挂止损单失败，将降级为本地监控: {e}")
             return None
 
     def place_take_profit(
-        self, symbol: str, side: str, tp_price: float, qty: float
+        self, symbol: str, side: str, tp_price: float, qty: float,
+        pos_side: str = "",
     ) -> Optional[int]:
         """
         挂交易所端止盈单（TAKE_PROFIT_MARKET）。side 为平仓方向。
         返回 algoId，失败返回 None。
         """
         try:
-            resp = self.client.futures_create_algo_order(
-                algoType="CONDITIONAL",
-                symbol=symbol,
-                side=side,
-                type="TAKE_PROFIT_MARKET",
-                quantity=str(qty),
-                triggerPrice=str(tp_price),
-                workingType="MARK_PRICE",
-                reduceOnly="true",
+            params = {
+                "algoType": "CONDITIONAL",
+                "symbol": symbol,
+                "side": side,
+                "type": "TAKE_PROFIT_MARKET",
+                "quantity": str(qty),
+                "triggerPrice": str(tp_price),
+                "workingType": "MARK_PRICE",
+            }
+            position_side = (
+                self._close_position_side_param(pos_side) if pos_side else None
             )
+            if position_side:
+                params["positionSide"] = position_side
+            else:
+                params["reduceOnly"] = "true"
+            resp = self.client.futures_create_algo_order(**params)
             algo_id = resp.get("algoId") or resp.get("orderId")
             log(f"[{symbol}] 止盈单已挂: {tp_price} (algoId={algo_id})")
+            self.last_error = ""
             return algo_id
         except Exception as e:
+            self.last_error = str(e)
             log(f"[{symbol}] 挂止盈单失败，将降级为本地监控: {e}")
             return None
 

@@ -245,6 +245,17 @@ class NewsTradingBot:
         resp = self.trader.open_position(symbol, side, qty)
         if resp is None:
             log(f"[{symbol}] 开仓失败")
+            self.trade_log.record_order_failed(
+                symbol,
+                "开仓",
+                self.trader.last_error or "未知错误",
+                {
+                    "side": side,
+                    "quantity": qty,
+                    "confidence": signal.confidence,
+                    "reasoning": signal.reasoning[:200],
+                },
+            )
             return
 
         # 以实际成交价为准计算止盈止损
@@ -258,8 +269,22 @@ class NewsTradingBot:
 
         # 交易所端保护单（优先）；失败则降级为本地监控
         close_side = "SELL" if pos_side == "long" else "BUY"
-        sl_id = self.trader.place_stop_loss(symbol, close_side, stop_price, qty)
-        tp_id = self.trader.place_take_profit(symbol, close_side, tp_price, qty)
+        sl_id = self.trader.place_stop_loss(symbol, close_side, stop_price, qty, pos_side)
+        if sl_id is None:
+            self.trade_log.record_order_failed(
+                symbol,
+                "挂止损单",
+                self.trader.last_error or "未知错误",
+                {"stop_price": stop_price, "quantity": qty, "degraded": "本地监控"},
+            )
+        tp_id = self.trader.place_take_profit(symbol, close_side, tp_price, qty, pos_side)
+        if tp_id is None:
+            self.trade_log.record_order_failed(
+                symbol,
+                "挂止盈单",
+                self.trader.last_error or "未知错误",
+                {"take_profit_price": tp_price, "quantity": qty, "degraded": "本地监控"},
+            )
 
         position = Position(
             symbol=symbol,
@@ -398,31 +423,55 @@ class NewsTradingBot:
         if pos.sl_order_id and pos.sl_order_id not in alive_ids:
             log(f"[{pos.symbol}] 止损单已失效，重新挂上")
             pos.sl_order_id = self.trader.place_stop_loss(
-                pos.symbol, close_side, pos.ai_stop_price, qty
+                pos.symbol, close_side, pos.ai_stop_price, qty, pos.side
             )
             if pos.sl_order_id is None:
                 pos.local_stop_price = pos.ai_stop_price
+                self.trade_log.record_order_failed(
+                    pos.symbol,
+                    "重挂止损单",
+                    self.trader.last_error or "未知错误",
+                    {"stop_price": pos.ai_stop_price, "quantity": qty},
+                )
         elif not pos.sl_order_id:
             pos.sl_order_id = self.trader.place_stop_loss(
-                pos.symbol, close_side, pos.ai_stop_price, qty
+                pos.symbol, close_side, pos.ai_stop_price, qty, pos.side
             )
             if pos.sl_order_id is None:
                 pos.local_stop_price = pos.ai_stop_price
+                self.trade_log.record_order_failed(
+                    pos.symbol,
+                    "挂止损单",
+                    self.trader.last_error or "未知错误",
+                    {"stop_price": pos.ai_stop_price, "quantity": qty},
+                )
 
         # 止盈单丢失则重挂
         if pos.tp_order_id and pos.tp_order_id not in alive_ids:
             log(f"[{pos.symbol}] 止盈单已失效，重新挂上")
             pos.tp_order_id = self.trader.place_take_profit(
-                pos.symbol, close_side, pos.ai_tp_price, qty
+                pos.symbol, close_side, pos.ai_tp_price, qty, pos.side
             )
             if pos.tp_order_id is None:
                 pos.local_tp_price = pos.ai_tp_price
+                self.trade_log.record_order_failed(
+                    pos.symbol,
+                    "重挂止盈单",
+                    self.trader.last_error or "未知错误",
+                    {"take_profit_price": pos.ai_tp_price, "quantity": qty},
+                )
         elif not pos.tp_order_id:
             pos.tp_order_id = self.trader.place_take_profit(
-                pos.symbol, close_side, pos.ai_tp_price, qty
+                pos.symbol, close_side, pos.ai_tp_price, qty, pos.side
             )
             if pos.tp_order_id is None:
                 pos.local_tp_price = pos.ai_tp_price
+                self.trade_log.record_order_failed(
+                    pos.symbol,
+                    "挂止盈单",
+                    self.trader.last_error or "未知错误",
+                    {"take_profit_price": pos.ai_tp_price, "quantity": qty},
+                )
 
     def check_local_tpsl(self, pos: Position, qty: float, mark_price: float):
         """本地降级模式下的止盈止损检查。"""
@@ -528,9 +577,15 @@ class NewsTradingBot:
         # 先撤掉保护单，避免平仓后残留裸单
         self.trader.cancel_all_algo_orders(pos.symbol)
 
-        resp = self.trader.close_position(pos.symbol, side, qty)
+        resp = self.trader.close_position(pos.symbol, side, qty, pos.side)
         if resp is None:
             log(f"[{pos.symbol}] 平仓失败，保留持仓状态待下轮重试")
+            self.trade_log.record_order_failed(
+                pos.symbol,
+                "平仓",
+                self.trader.last_error or "未知错误",
+                {"reason": reason, "side": pos.side, "quantity": qty},
+            )
             return
 
         # 计算本次盈亏（按成交价估算）

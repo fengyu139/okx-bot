@@ -24,6 +24,7 @@ EVENT_RISK_REJECT = "risk_reject"
 EVENT_MARKET_REJECT = "market_reject"
 EVENT_OPEN = "open"
 EVENT_CLOSE = "close"
+EVENT_ORDER_FAILED = "order_failed"
 EVENT_ERROR = "error"
 EVENT_INFO = "info"
 
@@ -128,6 +129,18 @@ class TradeLogger:
         """记录平仓。"""
         self.record(EVENT_CLOSE, symbol, payload, f"平仓 {payload.get('reason', '')}")
 
+    def record_order_failed(self, symbol: str, action: str, error: str, extra: Optional[Dict] = None):
+        """记录下单失败（开仓/平仓/保护单），用于在监控报告中体现失败原因。"""
+        data = {"action": action, "error": error}
+        if extra:
+            data.update(extra)
+        self.record(
+            EVENT_ORDER_FAILED,
+            symbol,
+            data,
+            f"{action}失败: {error}",
+        )
+
     def record_error(self, context: str, error: str):
         """记录异常。"""
         self.record(EVENT_ERROR, "", {"context": context, "error": error}, f"异常: {error}")
@@ -142,6 +155,7 @@ _EVENT_LABELS = {
     EVENT_MARKET_REJECT: "行情拒绝",
     EVENT_OPEN: "开仓",
     EVENT_CLOSE: "平仓",
+    EVENT_ORDER_FAILED: "下单失败",
     EVENT_ERROR: "异常",
     EVENT_INFO: "信息",
 }
@@ -153,6 +167,7 @@ _EVENT_COLORS = {
     EVENT_MARKET_REJECT: "#d97706",
     EVENT_OPEN: "#059669",
     EVENT_CLOSE: "#7c3aed",
+    EVENT_ORDER_FAILED: "#dc2626",
     EVENT_ERROR: "#dc2626",
     EVENT_INFO: "#6b7280",
 }
@@ -188,6 +203,7 @@ def build_html_report(
     opens = [r for r in records if r.get("event") == EVENT_OPEN]
     closes = [r for r in records if r.get("event") == EVENT_CLOSE]
     errors = [r for r in records if r.get("event") == EVENT_ERROR]
+    order_failed = [r for r in records if r.get("event") == EVENT_ORDER_FAILED]
     risk_rejects = [r for r in records if r.get("event") == EVENT_RISK_REJECT]
     market_rejects = [r for r in records if r.get("event") == EVENT_MARKET_REJECT]
     signals = [r for r in records if r.get("event") == EVENT_AI_SIGNAL]
@@ -217,6 +233,7 @@ def build_html_report(
         ("行情拒绝", len(market_rejects), ""),
         ("AI 调用", state.ai_call_count, ""),
         ("AI 累计成本", f"{state.ai_total_cost:.4f}", "USD"),
+        ("下单失败", len(order_failed), ""),
         ("异常次数", len(errors), ""),
     ]
     cards_html = "".join(
@@ -270,6 +287,11 @@ def build_html_report(
             )
         elif event == EVENT_CLOSE:
             detail = f"{detail} | 出场={data.get('exit_price', '-')} 盈亏={data.get('pnl', '-')}"
+        elif event == EVENT_ORDER_FAILED:
+            detail = (
+                f"{detail} | 操作={data.get('action', '-')} "
+                f"错误={data.get('error', '-')}"
+            )
         ts = str(r.get("ts", ""))[:19].replace("T", " ")
         rows.append(
             f"<tr><td class='ts'>{_esc(ts)}</td>"

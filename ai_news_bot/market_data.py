@@ -181,17 +181,22 @@ class MarketDataService:
 
     def calc_volume_ratio(self, klines: List[List], lookback: int = 20) -> float:
         """
-        成交量比：最近一根 K 线成交量 / 前 lookback 根均量。
+        成交量比：最近一根【已收盘】K 线的成交量 / 前 lookback 根均量。
 
         大于 1 说明放量，小于 1 说明缩量。
 
         注意：Binance 的 futures_klines 返回顺序是【最旧 -> 最新】升序，
-        因此最后一根才是最新的，不能取 [0]。
+        因此最后一根（klines[-1]）是当前正在走、尚未收盘的那根，
+        其成交量只是「从该 K 线开始到此刻」的累计量。若用它做分子，
+        而分母用已收盘 K 线的完整均量，比值会严重偏小 —— 15m K 线刚开盘时
+        量比几乎必然低于阈值，导致误杀正常信号。
+
+        因此分子取 klines[-2]（最近一根已收盘），与分母口径保持一致。
         """
-        if len(klines) < lookback + 1:
+        if len(klines) < lookback + 2:
             return 1.0
-        latest_vol = float(klines[-1][5])
-        history = [float(k[5]) for k in klines[-(lookback + 1) : -1]]
+        latest_vol = float(klines[-2][5])
+        history = [float(k[5]) for k in klines[-(lookback + 2) : -2]]
         if not history:
             return 1.0
         avg = sum(history) / len(history)

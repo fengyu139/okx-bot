@@ -77,7 +77,7 @@ class Trader:
 
     # ---------------- 精度 ----------------
     def _load_specs(self):
-        """缓存各 symbol 的 stepSize / minQty。"""
+        """缓存各 symbol 的 stepSize / minQty / minNotional。"""
         if self._specs:
             return self._specs
         try:
@@ -88,16 +88,29 @@ class Trader:
                     continue
                 filters = {f.get("filterType"): f for f in item.get("filters", [])}
                 lot = filters.get("LOT_SIZE", {})
+                # 名义金额下限（USDT），市价单也受此限制
+                min_notional = filters.get("MIN_NOTIONAL", {}).get("notional", 0)
+                try:
+                    min_notional = float(min_notional or 0)
+                except (TypeError, ValueError):
+                    min_notional = 0.0
                 self._specs[sym] = {
                     "stepSize": Decimal(str(lot.get("stepSize", "0.001"))),
                     "minQty": Decimal(str(lot.get("minQty", "0"))),
+                    "minNotional": min_notional,
                 }
         except Exception as e:
             log(f"加载合约精度失败: {e}")
         return self._specs
 
-    def round_qty(self, symbol: str, qty: float) -> float:
-        """按 stepSize 向下取整下单数量，并校验 minQty。返回 0 表示不可下单。"""
+    def round_qty(self, symbol: str, qty: float, price: float = 0.0) -> float:
+        """
+        按 stepSize 向下取整下单数量，并校验 minQty 与 minNotional。
+        返回 0 表示不可下单。
+
+        传入 price 时会校验名义金额是否达到交易所的 MIN_NOTIONAL 限制
+        （BTCUSDT 当前为 50 USDT），否则币安会拒单。
+        """
         if qty <= 0:
             return 0.0
         specs = self._load_specs()
@@ -106,11 +119,17 @@ class Trader:
             return 0.0
         step = spec["stepSize"]
         min_qty = spec["minQty"]
+        min_notional = spec.get("minNotional", 0.0)
         if step <= 0:
             return 0.0
         rounded = Decimal(str(qty)).quantize(step, rounding=ROUND_DOWN)
         if rounded < min_qty:
             return 0.0
+        # 名义金额不足交易所下限时无法下单
+        if min_notional > 0 and price > 0:
+            notional = float(rounded) * price
+            if notional < min_notional:
+                return 0.0
         return float(rounded)
 
     # ---------------- 账户 ----------------
@@ -139,6 +158,61 @@ class Trader:
         """获取单个 symbol 的非空持仓。"""
         positions = self.get_positions(symbol)
         return positions[0] if positions else None
+
+    def get_actual_entry_price(self, symbol: str, pos_side: str = "") -> float:
+        """
+        查询交易所侧的实际持仓入场价。
+
+        市价单的下单响应里不保证带 avgPrice（实测为 status=NEW、无 avgPrice），
+        必须回查持仓信息才能拿到真实成交均价。
+
+        对冲模式下按 positionSide 精确匹配，避免取到反方向的仓位。
+        """
+        positions = self.get_positions(symbol)
+        if not positions:
+            return 0.0
+        if self.get_dual_side_position() and pos_side:
+            want = "LONG" if pos_side == "long" else "SHORT"
+            for p in positions:
+                if p.get("positionSide") == want:
+                    try:
+                        return float(p.get("entryPrice", 0) or 0)
+                    except (TypeError, ValueError):
+                        return 0.0
+            return 0.0
+        try:
+            return float(positions[0].get("entryPrice", 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def get_last_fill_price(self, symbol: str, order_id=None) -> float:
+        """
+        查询最近一笔成交的均价，用于估算平仓盈亏。
+
+        市价单的下单响应同样可能不带 avgPrice，因此回查成交明细。
+        传入 order_id 时优先匹配该订单的成交。
+        """
+        try:
+            trades = self.client.futures_account_trades(symbol=symbol, limit=10) or []
+        except Exception as e:
+            log(f"查询成交明细失败 [{symbol}]: {e}")
+            return 0.0
+        if not trades:
+            return 0.0
+
+        # 按时间倒序，最新成交在前
+        trades = sorted(trades, key=lambda t: int(t.get("time", 0)), reverse=True)
+
+        if order_id is not None:
+            for t in trades:
+                if str(t.get("orderId", "")) == str(order_id):
+                    return float(t.get("price", 0) or 0)
+
+        t = trades[0]
+        try:
+            return float(t.get("price", 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
 
     def get_mark_price(self, symbol: str) -> float:
         """获取标记价格。"""
@@ -376,4 +450,4 @@ class Trader:
         notional = margin * lever
         if price <= 0:
             return 0.0
-        return self.round_qty(symbol, notional / price)
+        return self.round_qty(symbol, notional / price, price)

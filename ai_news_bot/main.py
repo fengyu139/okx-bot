@@ -226,9 +226,9 @@ class NewsTradingBot:
         # 按风控给出的仓位比例计算数量
         margin = balance * decision.position_ratio
         notional = margin * config.AI_LEVERAGE
-        qty = self.trader.round_qty(symbol, notional / price)
+        qty = self.trader.round_qty(symbol, notional / price, price)
         if qty <= 0:
-            log(f"[{symbol}] 计算数量不足最小下单量，跳过开仓")
+            log(f"[{symbol}] 计算数量不足最小下单量（名义需≥50 USDT），跳过开仓")
             return
 
         side = "BUY" if signal.action == "LONG" else "SELL"
@@ -259,7 +259,11 @@ class NewsTradingBot:
             return
 
         # 以实际成交价为准计算止盈止损
-        entry_price = float(resp.get("avgPrice") or 0) or price
+        # 注意：市价单的下单响应可能不带 avgPrice（实测 status=NEW 无该字段），
+        # 此时回查交易所持仓信息拿真实成交均价。
+        entry_price = float(resp.get("avgPrice") or 0)
+        if entry_price <= 0:
+            entry_price = self.trader.get_actual_entry_price(symbol, pos_side)
         if entry_price <= 0:
             entry_price = price
 
@@ -589,7 +593,10 @@ class NewsTradingBot:
             return
 
         # 计算本次盈亏（按成交价估算）
+        # 市价单的下单响应可能不带 avgPrice，优先回查实际成交明细
         avg_price = float(resp.get("avgPrice") or 0)
+        if avg_price <= 0:
+            avg_price = self.trader.get_last_fill_price(pos.symbol, resp.get("orderId"))
         exit_price = avg_price if avg_price > 0 else self.trader.get_mark_price(pos.symbol)
         pnl = 0.0
         if exit_price > 0 and pos.entry_price > 0:

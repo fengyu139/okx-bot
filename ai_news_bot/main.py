@@ -268,7 +268,7 @@ class NewsTradingBot:
             entry_price = price
 
         stop_price, tp_price = self.trader.compute_stop_take_profit(
-            pos_side, entry_price, signal.take_profit_pct, signal.stop_loss_pct
+            pos_side, entry_price, signal.take_profit_pct, signal.stop_loss_pct, symbol
         )
 
         # 交易所端保护单（优先）；失败则降级为本地监控

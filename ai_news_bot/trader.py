@@ -88,20 +88,57 @@ class Trader:
                     continue
                 filters = {f.get("filterType"): f for f in item.get("filters", [])}
                 lot = filters.get("LOT_SIZE", {})
+                price_filter = filters.get("PRICE_FILTER", {})
                 # 名义金额下限（USDT），市价单也受此限制
                 min_notional = filters.get("MIN_NOTIONAL", {}).get("notional", 0)
                 try:
                     min_notional = float(min_notional or 0)
                 except (TypeError, ValueError):
                     min_notional = 0.0
+                # 价格最小变动单位，决定挂单价格允许的小数位数
+                try:
+                    tick_size = Decimal(str(price_filter.get("tickSize", "0.01")))
+                except Exception:
+                    tick_size = Decimal("0.01")
+                if tick_size <= 0:
+                    tick_size = Decimal("0.01")
+                try:
+                    max_price = float(price_filter.get("maxPrice", 0) or 0)
+                except (TypeError, ValueError):
+                    max_price = 0.0
                 self._specs[sym] = {
                     "stepSize": Decimal(str(lot.get("stepSize", "0.001"))),
                     "minQty": Decimal(str(lot.get("minQty", "0"))),
                     "minNotional": min_notional,
+                    "tickSize": tick_size,
+                    "maxPrice": max_price,
                 }
         except Exception as e:
             log(f"加载合约精度失败: {e}")
         return self._specs
+
+    def round_price(self, symbol: str, price: float) -> float:
+        """
+        把价格对齐到该合约的 tickSize（最小变动单位）。
+
+        币安要求挂单价格的小数位不能超过 tickSize 允许的位数，
+        否则报 -1111 "Precision is over the maximum defined for this asset"。
+        例如 LINKUSDT 的 tickSize=0.001，止盈价 14.264102 必须对齐成 14.264。
+        """
+        if price <= 0:
+            return 0.0
+        specs = self._load_specs()
+        spec = specs.get(symbol)
+        if spec is None:
+            return round(price, 8)
+        tick = spec.get("tickSize", Decimal("0.01"))
+        if tick <= 0:
+            return round(price, 8)
+        try:
+            quantized = Decimal(str(price)).quantize(tick, rounding=ROUND_DOWN)
+        except Exception:
+            return round(price, 8)
+        return float(quantized)
 
     def round_qty(self, symbol: str, qty: float, price: float = 0.0) -> float:
         """
@@ -236,7 +273,9 @@ class Trader:
             code = getattr(e, "code", None)
             # -4046 No need to change margin type：已经是该模式，忽略
             # -4047 No need to change margin type for isolated
-            if code not in (-4046, -4047):
+            # -4067 Position side cannot be changed if there exists open orders
+            #      （该 symbol 尚有挂单时无法切换保证金模式，属幂等噪音）
+            if code not in (-4046, -4047, -4067):
                 log(f"设置全仓模式失败(可忽略): {e}")
         try:
             self.client.futures_change_leverage(symbol=symbol, leverage=lever)
@@ -333,13 +372,15 @@ class Trader:
         返回 algoId，失败返回 None。
         """
         try:
+            # 挂单前再按 tickSize 对齐一次，防止外部传入未对齐的价格
+            trigger = self.round_price(symbol, stop_price)
             params = {
                 "algoType": "CONDITIONAL",
                 "symbol": symbol,
                 "side": side,
                 "type": "STOP_MARKET",
                 "quantity": str(qty),
-                "triggerPrice": str(stop_price),
+                "triggerPrice": str(trigger),
                 "workingType": "MARK_PRICE",
             }
             position_side = (
@@ -368,13 +409,15 @@ class Trader:
         返回 algoId，失败返回 None。
         """
         try:
+            # 挂单前再按 tickSize 对齐一次，防止外部传入未对齐的价格
+            trigger = self.round_price(symbol, tp_price)
             params = {
                 "algoType": "CONDITIONAL",
                 "symbol": symbol,
                 "side": side,
                 "type": "TAKE_PROFIT_MARKET",
                 "quantity": str(qty),
-                "triggerPrice": str(tp_price),
+                "triggerPrice": str(trigger),
                 "workingType": "MARK_PRICE",
             }
             position_side = (
@@ -423,12 +466,16 @@ class Trader:
 
     # ---------------- 组合计算 ----------------
     def compute_stop_take_profit(
-        self, side: str, entry_price: float, tp_pct: float, sl_pct: float
+        self, side: str, entry_price: float, tp_pct: float, sl_pct: float,
+        symbol: str = "",
     ) -> Tuple[float, float]:
         """
         按开仓价计算止盈价与止损价。
         side: long / short
         返回 (stop_price, take_profit_price)
+
+        传入 symbol 时会按该合约的 tickSize 对齐价格，
+        否则小数位过多会导致币安拒单（-1111）。
         """
         if side == "long":
             stop = entry_price * (1 - sl_pct / 100)
@@ -436,7 +483,12 @@ class Trader:
         else:
             stop = entry_price * (1 + sl_pct / 100)
             tp = entry_price * (1 - tp_pct / 100)
-        return round(stop, 8), round(tp, 8)
+        if symbol:
+            stop = self.round_price(symbol, stop)
+            tp = self.round_price(symbol, tp)
+        else:
+            stop, tp = round(stop, 8), round(tp, 8)
+        return stop, tp
 
     def calc_position_qty(
         self, symbol: str, balance: float, price: float, leverage: int = None

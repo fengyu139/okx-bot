@@ -224,30 +224,67 @@ class Trader:
 
     def get_last_fill_price(self, symbol: str, order_id=None) -> float:
         """
-        查询最近一笔成交的均价，用于估算平仓盈亏。
+        查询某笔订单的成交均价，用于估算平仓盈亏。
 
-        市价单的下单响应同样可能不带 avgPrice，因此回查成交明细。
-        传入 order_id 时优先匹配该订单的成交。
+        注意：币安的 userTrades 接口在传 limit 时返回的是「最早 N 笔」而非
+        「最近 N 笔」，直接取首条会拿到很久以前的成交，导致盈亏算错。
+        这里改用下单时间做时间窗口查询，精确定位该订单的成交。
+        """
+        if order_id is None:
+            return 0.0
+
+        # 先拿到该订单的成交时间，再用时间窗口精确查成交明细
+        try:
+            order = self.client.futures_get_order(symbol=symbol, orderId=order_id)
+        except Exception as e:
+            log(f"查询订单详情失败 [{symbol}] orderId={order_id}: {e}")
+            return 0.0
+
+        ts = order.get("updateTime") or order.get("time")
+        if ts is None:
+            return 0.0
+
+        try:
+            trades = (
+                self.client.futures_account_trades(
+                    symbol=symbol, startTime=int(ts) - 120000, endTime=int(ts) + 120000,
+                    limit=50,
+                )
+                or []
+            )
+        except Exception as e:
+            log(f"查询成交明细失败 [{symbol}]: {e}")
+            return 0.0
+
+        # 优先匹配该订单的成交
+        matched = [t for t in trades if str(t.get("orderId", "")) == str(order_id)]
+        candidates = matched or trades
+        if not candidates:
+            return 0.0
+
+        # 取最新一笔
+        candidates.sort(key=lambda t: int(t.get("time", 0)), reverse=True)
+        try:
+            return float(candidates[0].get("price", 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def get_last_fill_price_fallback(self, symbol: str) -> float:
+        """
+        查询该 symbol 最近一笔成交的均价（兜底用）。
+
+        不传 limit，让币安返回全部成交记录，再取时间最新的一笔。
         """
         try:
-            trades = self.client.futures_account_trades(symbol=symbol, limit=10) or []
+            trades = self.client.futures_account_trades(symbol=symbol) or []
         except Exception as e:
             log(f"查询成交明细失败 [{symbol}]: {e}")
             return 0.0
         if not trades:
             return 0.0
-
-        # 按时间倒序，最新成交在前
-        trades = sorted(trades, key=lambda t: int(t.get("time", 0)), reverse=True)
-
-        if order_id is not None:
-            for t in trades:
-                if str(t.get("orderId", "")) == str(order_id):
-                    return float(t.get("price", 0) or 0)
-
-        t = trades[0]
+        trades.sort(key=lambda t: int(t.get("time", 0)), reverse=True)
         try:
-            return float(t.get("price", 0) or 0)
+            return float(trades[0].get("price", 0) or 0)
         except (TypeError, ValueError):
             return 0.0
 

@@ -597,6 +597,8 @@ class NewsTradingBot:
         avg_price = float(resp.get("avgPrice") or 0)
         if avg_price <= 0:
             avg_price = self.trader.get_last_fill_price(pos.symbol, resp.get("orderId"))
+        if avg_price <= 0:
+            avg_price = self.trader.get_last_fill_price_fallback(pos.symbol)
         exit_price = avg_price if avg_price > 0 else self.trader.get_mark_price(pos.symbol)
         pnl = 0.0
         if exit_price > 0 and pos.entry_price > 0:

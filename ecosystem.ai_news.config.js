@@ -49,7 +49,7 @@ module.exports = {
 
         // ===== 交易参数 =====
         AI_LEVERAGE: '10',
-        AI_POSITION_RATIO: '0.7',
+        // 可用余额按剩余名额均分，三仓时依次使用 1/3、1/2、全部
         AI_MAX_CONCURRENT_POSITIONS: '3',
         AI_MIN_CONFIDENCE: '0.6',
         AI_MAX_HOLD_HOURS: '72',

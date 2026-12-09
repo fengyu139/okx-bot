@@ -21,7 +21,7 @@ class RiskDecision:
 
     allowed: bool
     reason: str = ""
-    # 允许时给出的实际仓位比例（可能被风控下调）
+    # 本次保证金占当前可用余额的比例，按剩余持仓名额计算
     position_ratio: float = 0.0
 
     def __bool__(self) -> bool:
@@ -131,16 +131,12 @@ class RiskManager:
         if balance <= 0:
             return RiskDecision(False, "账户可用余额为 0")
 
-        # 仓位比例：基础比例按置信度微调（置信度越高仓位略大）
-        # 高置信度（>= 0.85）在基准上放大 1.25 倍，上限同样是基准的 1.25 倍，
-        # 即 AI_POSITION_RATIO=0.7 时最高可用到 87.5% 保证金。
-        ratio = config.AI_POSITION_RATIO
-        if signal.confidence >= 0.85:
-            ratio = min(ratio * 1.25, config.AI_POSITION_RATIO * 1.25)
-        elif signal.confidence < 0.7:
-            ratio = ratio * 0.75
+        # 可用余额按剩余持仓名额均分，不再按置信度调整金额。
+        # 最多三仓时：空仓用 1/3，已有一仓用 1/2，已有两仓用全部。
+        remaining_slots = config.AI_MAX_CONCURRENT_POSITIONS - len(self.state.positions)
+        ratio = 1.0 / remaining_slots
 
-        return RiskDecision(True, "风控通过", round(ratio, 4))
+        return RiskDecision(True, "风控通过", ratio)
 
     def record_open(self, symbol: str):
         """记录开仓，更新交易统计与间隔。"""

@@ -526,17 +526,3 @@ class Trader:
         else:
             stop, tp = round(stop, 8), round(tp, 8)
         return stop, tp
-
-    def calc_position_qty(
-        self, symbol: str, balance: float, price: float, leverage: int = None
-    ) -> float:
-        """
-        按账户余额与比例计算下单数量（基础币数量）。
-        数量 = 余额 * 仓位比例 * 杠杆 / 价格
-        """
-        lever = leverage or config.AI_LEVERAGE
-        margin = balance * config.AI_POSITION_RATIO
-        notional = margin * lever
-        if price <= 0:
-            return 0.0
-        return self.round_qty(symbol, notional / price, price)

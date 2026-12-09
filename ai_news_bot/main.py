@@ -90,7 +90,7 @@ class NewsTradingBot:
         log(
             f"AI 新闻机器人初始化完成 | 模式={'测试网' if config.BINANCE_TESTNET else '实盘'} "
             f"| 模型={config.DEEPSEEK_MODEL} | 杠杆={config.AI_LEVERAGE}x "
-            f"| 仓位比例={config.AI_POSITION_RATIO} "
+            f"| 仓位分配=可用余额按剩余持仓名额均分 "
             f"| 行情验证={'开启' if config.MARKET_VALIDATION_ENABLED else '关闭'}"
         )
 

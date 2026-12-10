@@ -506,8 +506,24 @@ class NewsTradingBot:
         mark_price: float,
         entry_price: float,
     ):
-        """到点就让 AI 复查持仓逻辑是否反转。"""
+        """到点就让 AI 复查持仓逻辑是否反转。
+
+        前置条件：仓位必须处于盈利状态才允许 AI 复查触发平仓。
+        亏损时不调用 AI 复查，避免在浮亏阶段被消息面噪音误判反转而平仓，
+        亏损仓位只交给止损单、本地止损和超时强平处理。
+        """
         if self.llm is None or self.universe is None:
+            return
+
+        is_profit = (
+            entry_price > 0
+            and mark_price > 0
+            and (
+                (pos.side == "long" and mark_price > entry_price)
+                or (pos.side == "short" and mark_price < entry_price)
+            )
+        )
+        if not is_profit:
             return
 
         now = datetime.now(timezone.utc)
@@ -545,6 +561,30 @@ class NewsTradingBot:
         pos.last_recheck = now.isoformat()
 
         if decision.should_close:
+            # AI 调用期间价格可能已转亏，决策执行前再以最新标记价复核一次
+            latest_price = self.trader.get_mark_price(pos.symbol)
+            still_profit = (
+                latest_price > 0
+                and (
+                    (pos.side == "long" and latest_price > entry_price)
+                    or (pos.side == "short" and latest_price < entry_price)
+                )
+            )
+            if not still_profit:
+                log(f"[{pos.symbol}] AI 复查曾判定反转，但当前已转为亏损，取消复查平仓")
+                self.trade_log.record(
+                    "info",
+                    pos.symbol,
+                    {
+                        "event": "recheck",
+                        "should_close": False,
+                        "skipped_close": True,
+                        "confidence": decision.confidence,
+                        "reasoning": decision.reasoning,
+                    },
+                    f"AI 复查反转已被盈利条件拦截: {decision.reasoning}",
+                )
+                return
             log(f"🔄 [{pos.symbol}] AI 判定持仓逻辑已反转，平仓")
             self.trade_log.record(
                 "info",

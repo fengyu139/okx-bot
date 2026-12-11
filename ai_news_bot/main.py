@@ -46,7 +46,7 @@ from ai_news_bot.news_source import NewsFetcher, NewsItem
 from ai_news_bot.risk import RiskManager
 from ai_news_bot.state import Position, StateStore
 from ai_news_bot.trade_log import TradeLogger, refresh_report
-from ai_news_bot.trader import Trader
+from ai_news_bot.trader import AlgoQueryError, PositionQueryError, Trader
 from ai_news_bot.universe import Universe
 
 
@@ -86,6 +86,10 @@ class NewsTradingBot:
         if balance > 0 and self.store.state.initial_balance <= 0:
             self.store.state.initial_balance = balance
             log(f"记录初始余额: {balance:.2f} USDT")
+
+        # 启动对账：以交易所实际持仓为准，补录本地缺失状态（查询失败则保留本地状态）
+        self.reconcile_positions()
+        self.store.save()
 
         log(
             f"AI 新闻机器人初始化完成 | 模式={'测试网' if config.BINANCE_TESTNET else '实盘'} "
@@ -312,6 +316,8 @@ class NewsTradingBot:
             position.local_tp_price = tp_price
 
         self.store.add_position(position)
+        # 成交后立即落盘：进程在本轮结束前崩溃/重启也不丢这条持仓状态
+        self.store.save()
         self.risk.record_open(symbol)
         log(
             f"✅ [{symbol}] 持仓建立 | 入场价={entry_price} 止损={stop_price} 止盈={tp_price} "
@@ -341,6 +347,107 @@ class NewsTradingBot:
             },
         )
 
+    # ---------------- 持仓对账（以交易所实际持仓为准） ----------------
+    def reconcile_positions(self) -> bool:
+        """用交易所实际持仓对账本地状态。
+
+        - 查询成功：本地缺失的实际仓位补录（止盈止损按默认比例生成，
+          下一轮持仓管理会挂交易所保护单）；本地与数量/入场价不一致的校正；
+          本地有、交易所确认无的删除并撤残留条件单。
+        - 查询失败：返回 False，完整保留本地状态，绝不删仓、不撤保护单。
+
+        返回 True 表示对账成功，False 表示查询未知（本地状态未动）。
+        """
+        if self.trader is None:
+            return False
+        try:
+            actual_list = self.trader.get_positions()
+        except PositionQueryError:
+            log("⚠️ 持仓对账查询失败，本轮保留本地持仓状态、不做任何清理")
+            self.trade_log.record_error("reconcile_positions", "持仓查询失败，保留本地状态")
+            return False
+
+        dual = self.trader.get_dual_side_position()
+        actual_by_symbol = {}
+        for p in actual_list or []:
+            sym = p.get("symbol")
+            if not sym:
+                continue
+            amt = float(p.get("positionAmt", 0) or 0)
+            if amt == 0:
+                continue
+            actual_by_symbol[sym] = p
+
+        # 1) 交易所确认无仓而本地有的：删除本地记录并撤销残留条件单
+        #    （此处查询已成功，空仓是可信结论，与查询失败严格区分）
+        for sym in list(self.store.state.positions.keys()):
+            if sym not in actual_by_symbol:
+                log(f"[{sym}] 对账确认交易所无持仓，清理本地状态")
+                self.trader.cancel_all_algo_orders(sym)
+                self.store.remove_position(sym)
+
+        # 2) 以实际仓位为准：补录缺失 / 校正数量、入场价、方向
+        for sym, p in actual_by_symbol.items():
+            amt = float(p.get("positionAmt", 0) or 0)
+            if dual:
+                ps = str(p.get("positionSide", "")).upper()
+                side = "long" if ps == "LONG" else "short" if ps == "SHORT" else (
+                    "long" if amt > 0 else "short"
+                )
+            else:
+                side = "long" if amt > 0 else "short"
+            qty = abs(amt)
+            entry = float(p.get("entryPrice", 0) or 0)
+
+            existing = self.store.get_position(sym)
+            if existing is not None:
+                if side != existing.side:
+                    log(f"[{sym}] 对账方向修正: 本地={existing.side} -> 实际={side}")
+                    existing.side = side
+                existing.quantity = qty
+                if entry > 0:
+                    existing.entry_price = entry
+                continue
+
+            # 本地缺失：补录。开仓时间尽量取交易所更新时间，还原大致持仓时长
+            open_time = datetime.now(timezone.utc)
+            upd = p.get("updateTime")
+            if upd:
+                try:
+                    open_time = datetime.fromtimestamp(int(upd) / 1000, timezone.utc)
+                except Exception:
+                    pass
+            if entry <= 0:
+                entry = self.trader.get_mark_price(sym)
+            stop_price, tp_price = self.trader.compute_stop_take_profit(
+                side, entry, 5.0, 3.0, sym
+            )
+            adopted = Position(
+                symbol=sym,
+                side=side,
+                entry_price=entry,
+                quantity=qty,
+                leverage=config.AI_LEVERAGE,
+                open_time=open_time.isoformat(),
+                confidence=0.0,
+                reasoning="交易所对账补录（本地状态缺失，以实际持仓为准）",
+                ai_stop_price=stop_price,
+                ai_tp_price=tp_price,
+                ai_holding_hours=config.AI_MAX_HOLD_HOURS,
+            )
+            self.store.add_position(adopted)
+            log(
+                f"🔁 [{sym}] 对账补录实际持仓: {side} qty={qty} entry={entry} "
+                f"止损={stop_price} 止盈={tp_price}（下一轮挂保护单）"
+            )
+            self.trade_log.record(
+                "info",
+                sym,
+                {"event": "reconcile_adopt", "side": side, "quantity": qty, "entry_price": entry},
+                "对账补录交易所实际持仓",
+            )
+        return True
+
     # ---------------- 持仓管理 ----------------
     def manage_positions(self, news_by_symbol: Dict[str, List[NewsItem]]):
         """检查持仓：保护单存活、本地 TP/SL、超时强平、AI 复查。"""
@@ -353,15 +460,24 @@ class NewsTradingBot:
                 continue
             try:
                 self.manage_single_position(pos, news_by_symbol)
+            except PositionQueryError:
+                # 查询未知：保留本地状态与保护单，跳过本币种本轮管理，下轮重试
+                log(f"[{symbol}] 持仓查询失败，跳过本轮管理并保留本地状态")
+                continue
             except Exception as e:
                 log(f"[{symbol}] 持仓管理异常: {e}")
 
     def manage_single_position(self, pos: Position, news_by_symbol: Dict[str, List[NewsItem]]):
-        """单个持仓的完整检查。"""
-        # 实际持仓可能已被手工平掉
+        """单个持仓的完整检查。
+
+        以交易所实际持仓为准：接口查询成功且确无仓位才允许清理本地状态。
+        查询失败抛 PositionQueryError，由 manage_positions 捕获后保留状态、
+        不撤保护单、跳过本轮管理。
+        """
         actual = self.trader.get_position(pos.symbol)
         if actual is None:
-            log(f"[{pos.symbol}] 交易所已无持仓，清理本地状态")
+            # 能走到这里说明查询已成功返回（失败会抛异常），空仓结论可信
+            log(f"[{pos.symbol}] 接口确认交易所无持仓，清理本地状态")
             self.trader.cancel_all_algo_orders(pos.symbol)
             self.store.remove_position(pos.symbol)
             return
@@ -371,6 +487,11 @@ class NewsTradingBot:
         if current_qty <= 0:
             self.store.remove_position(pos.symbol)
             return
+        # 以交易所实际数量/入场价校正本地记录，避免报告与实际不一致
+        pos.quantity = current_qty
+        actual_entry = float(actual.get("entryPrice", 0) or 0)
+        if actual_entry > 0:
+            pos.entry_price = actual_entry
 
         entry_price = float(actual.get("entryPrice", 0)) or pos.entry_price
         mark_price = self.trader.get_mark_price(pos.symbol)
@@ -411,7 +532,9 @@ class NewsTradingBot:
         """确保止盈止损保护单仍然存在，不存在则重新挂上。"""
         try:
             open_algo = self.trader.get_open_algo_orders(pos.symbol)
-        except Exception:
+        except AlgoQueryError:
+            # 查询未知 ≠ 无保护单：保留原订单 ID，不重复挂单，下轮重试
+            log(f"[{pos.symbol}] 条件单查询失败，跳过保护单检查并保留原订单")
             return
 
         alive_ids = set()
@@ -742,10 +865,13 @@ class NewsTradingBot:
                 f"新增 {len(relevant_macro)} 条（该标的共 {len(macro_items)} 条）"
             )
 
-        # 3. 新闻驱动的开仓
+        # 3. 以交易所实际持仓对账（查询失败则保留本地状态，绝不据此删仓）
+        self.reconcile_positions()
+
+        # 4. 新闻驱动的开仓
         self.handle_news_signals(news_by_symbol)
 
-        # 4. 持仓管理
+        # 5. 持仓管理
         self.manage_positions(news_by_symbol)
 
         # 5. 保存状态

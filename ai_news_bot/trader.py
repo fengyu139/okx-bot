@@ -17,6 +17,22 @@ from . import config
 from .logging_setup import log
 
 
+class PositionQueryError(RuntimeError):
+    """交易所持仓查询失败（网络/限流/超时等）。
+
+    必须与「确认无持仓」严格区分：查询失败时禁止删除本地状态、
+    禁止撤销止盈止损单、禁止据此判定空仓。
+    """
+
+
+class AlgoQueryError(RuntimeError):
+    """交易所条件单查询失败（网络/限流/超时等）。
+
+    必须与「确认无条件单」严格区分：查询失败时禁止重复挂单，
+    应保留本地订单 ID，下轮重试。
+    """
+
+
 class Trader:
     """封装币安永续合约的交易操作。"""
 
@@ -182,17 +198,25 @@ class Trader:
         return 0.0
 
     def get_positions(self, symbol: Optional[str] = None) -> List[Dict]:
-        """获取持仓信息（仅非空持仓）。"""
+        """获取交易所实际持仓信息（仅非空持仓）。
+
+        查询失败（网络/限流/超时等）抛 PositionQueryError，绝不返回空列表，
+        以免被上层误判为「确认无持仓」而删除本地状态、撤销保护单。
+        仅当接口成功返回时，空列表才表示确认无持仓。
+        """
         try:
             params = {"symbol": symbol} if symbol else {}
             data = self.client.futures_position_information(**params)
             return [p for p in data if float(p.get("positionAmt", 0) or 0) != 0]
         except Exception as e:
-            log(f"获取持仓失败: {e}")
-            return []
+            log(f"获取持仓失败（视为查询未知，保留本地状态）: {e}")
+            raise PositionQueryError(str(e)) from e
 
     def get_position(self, symbol: str) -> Optional[Dict]:
-        """获取单个 symbol 的非空持仓。"""
+        """获取单个 symbol 的非空持仓；查询失败抛 PositionQueryError。
+
+        返回 None 仅表示接口确认该币种无持仓，不表示查询失败。
+        """
         positions = self.get_positions(symbol)
         return positions[0] if positions else None
 
@@ -204,8 +228,12 @@ class Trader:
         必须回查持仓信息才能拿到真实成交均价。
 
         对冲模式下按 positionSide 精确匹配，避免取到反方向的仓位。
+        查询失败返回 0.0，由上层用标记价兜底（已成交开仓不能因此中断）。
         """
-        positions = self.get_positions(symbol)
+        try:
+            positions = self.get_positions(symbol)
+        except PositionQueryError:
+            return 0.0
         if not positions:
             return 0.0
         if self.get_dual_side_position() and pos_side:
@@ -475,12 +503,16 @@ class Trader:
             return None
 
     def get_open_algo_orders(self, symbol: str) -> List[Dict]:
-        """获取某 symbol 的未成交条件单（止盈止损）。"""
+        """获取某 symbol 的未成交条件单（止盈止损）。
+
+        查询失败抛 AlgoQueryError，不返回空列表，以免上层误判保护单丢失
+        而重复挂单（重复挂单会顶替原保护单、放大敞口）。
+        """
         try:
             return self.client.futures_get_open_algo_orders(symbol=symbol) or []
         except Exception as e:
-            log(f"获取条件单失败 [{symbol}]: {e}")
-            return []
+            log(f"获取条件单失败 [{symbol}]（视为查询未知，不重复挂单）: {e}")
+            raise AlgoQueryError(str(e)) from e
 
     def cancel_algo_order(self, symbol: str, algo_id) -> bool:
         """撤销条件单。"""

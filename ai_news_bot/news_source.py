@@ -176,6 +176,9 @@ class NewsFetcher:
     """新闻抓取器：汇总 RSS 与 CryptoPanic，统一去重与归类。"""
 
     def __init__(self):
+        # 本次进程内已被永久拒绝（403/404/410）的源，避免每轮重复请求并刷屏日志。
+        # 403 多为 Cloudflare 对服务器出口 IP 的封禁，换 UA 也无法绕过。
+        self._disabled_feeds: Set[str] = set()
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -192,10 +195,21 @@ class NewsFetcher:
         """抓取并解析单个 RSS 源。is_macro=True 表示这是宏观/行业级新闻源。"""
         items: List[NewsItem] = []
         resp = None
+        # 已在本次进程内确认被永久拒绝的源，直接跳过，不再刷屏
+        if feed_url in self._disabled_feeds:
+            return items
         # 部分站点（如 CryptoSlate）有较严格的限流，遇到 429 做退避重试
         for attempt in range(1, config.NEWS_FETCH_RETRIES + 1):
             try:
                 resp = self.session.get(feed_url, timeout=config.NEWS_FETCH_TIMEOUT)
+                # 403/404/410 属于源站封禁或源已失效，重试无意义
+                if resp.status_code in (403, 404, 410):
+                    self._disabled_feeds.add(feed_url)
+                    log(
+                        f"RSS 源不可用({resp.status_code}) {feed_url}，"
+                        f"本次运行内跳过（可在 .env 的 NEWS_RSS_FEEDS 中移除）"
+                    )
+                    return []
                 if resp.status_code == 429:
                     if attempt < config.NEWS_FETCH_RETRIES:
                         delay = config.NEWS_FETCH_RETRY_DELAY_SEC * attempt

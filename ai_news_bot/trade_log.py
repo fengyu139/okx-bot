@@ -370,7 +370,7 @@ def build_html_report(
 </head>
 <body>
 <h1>AI 新闻驱动交易机器人 · 监控报告</h1>
-<div class="sub">生成时间 {_esc(now.strftime('%Y-%m-%d %H:%M:%S'))} UTC · 模式 {_esc('测试网' if config.BINANCE_TESTNET else '实盘')} · 模型 {_esc(config.DEEPSEEK_MODEL)}</div>
+<div class="sub">生成时间 {_esc(now.strftime('%Y-%m-%d %H:%M:%S'))} UTC · 模式 {_esc('测试网' if config.BINANCE_TESTNET else '实盘')} · 模型 {_esc(config.LLM_PROVIDER)}/{_esc(config.LLM_MODEL)}</div>
 
 <div class="cards">{cards_html}</div>
 

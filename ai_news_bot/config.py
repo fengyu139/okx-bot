@@ -72,7 +72,37 @@ def _env_list(name: str, default: List[str]) -> List[str]:
     return items if items else default
 
 
-# ---------------- LLM ----------------
+# ---------------- LLM（支持 deepseek / openai 切换） ----------------
+# 切换模型只需改 .env：
+#   LLM_PROVIDER=openai
+#   OPENAI_API_KEY=sk-...
+#   OPENAI_MODEL=gpt-4o-mini
+# 不配置时保持原行为：DeepSeek + deepseek-chat
+LLM_PROVIDER = _env_str("LLM_PROVIDER", "deepseek").strip().lower()
+# 统一配置（新方案，优先）
+LLM_API_KEY = _env_str("LLM_API_KEY")
+LLM_MODEL = _env_str("LLM_MODEL")
+LLM_BASE_URL = _env_str("LLM_BASE_URL")
+LLM_TIMEOUT = _env_int("LLM_TIMEOUT", 60)
+LLM_MAX_TOKENS = _env_int("LLM_MAX_TOKENS", 1500)
+LLM_TEMPERATURE = _env_float("LLM_TEMPERATURE", 0.2)
+LLM_MAX_RETRIES = _env_int("LLM_MAX_RETRIES", 3)
+LLM_INPUT_PRICE_PER_M = _env_float("LLM_INPUT_PRICE_PER_M", 0.0)
+LLM_OUTPUT_PRICE_PER_M = _env_float("LLM_OUTPUT_PRICE_PER_M", 0.0)
+
+# OpenAI 配置（api.openai.com 时可省略 BASE_URL）
+OPENAI_API_KEY = _env_str("OPENAI_API_KEY")
+OPENAI_MODEL = _env_str("OPENAI_MODEL", "gpt-4o-mini")
+OPENAI_BASE_URL = _env_str("OPENAI_BASE_URL", "https://api.openai.com/v1")
+# 计价（美元/百万 token），用于成本估算，可按实际账单调整
+OPENAI_INPUT_PRICE_PER_M = _env_float("OPENAI_INPUT_PRICE_PER_M", 0.15)
+OPENAI_OUTPUT_PRICE_PER_M = _env_float("OPENAI_OUTPUT_PRICE_PER_M", 0.60)
+OPENAI_TIMEOUT = _env_int("OPENAI_TIMEOUT", 60)
+OPENAI_MAX_TOKENS = _env_int("OPENAI_MAX_TOKENS", 1500)
+OPENAI_TEMPERATURE = _env_float("OPENAI_TEMPERATURE", 0.2)
+OPENAI_MAX_RETRIES = _env_int("OPENAI_MAX_RETRIES", 3)
+
+# DeepSeek 旧配置保留兼容
 DEEPSEEK_API_KEY = _env_str("DEEPSEEK_API_KEY")
 DEEPSEEK_MODEL = _env_str("DEEPSEEK_MODEL", "deepseek-chat")
 DEEPSEEK_BASE_URL = _env_str("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
@@ -80,9 +110,38 @@ DEEPSEEK_TIMEOUT = _env_int("DEEPSEEK_TIMEOUT", 60)
 DEEPSEEK_MAX_TOKENS = _env_int("DEEPSEEK_MAX_TOKENS", 1500)
 DEEPSEEK_TEMPERATURE = _env_float("DEEPSEEK_TEMPERATURE", 0.2)
 DEEPSEEK_MAX_RETRIES = _env_int("DEEPSEEK_MAX_RETRIES", 3)
-# DeepSeek 计价（美元 / 百万 token），用于成本日志估算
 DEEPSEEK_INPUT_PRICE_PER_M = _env_float("DEEPSEEK_INPUT_PRICE_PER_M", 0.27)
 DEEPSEEK_OUTPUT_PRICE_PER_M = _env_float("DEEPSEEK_OUTPUT_PRICE_PER_M", 1.10)
+
+if LLM_PROVIDER == "openai":
+    LLM_API_KEY = LLM_API_KEY or OPENAI_API_KEY
+    LLM_MODEL = LLM_MODEL or OPENAI_MODEL
+    LLM_BASE_URL = LLM_BASE_URL or OPENAI_BASE_URL
+    LLM_TIMEOUT = LLM_TIMEOUT if os.getenv("LLM_TIMEOUT") is not None else OPENAI_TIMEOUT
+    LLM_MAX_TOKENS = LLM_MAX_TOKENS if os.getenv("LLM_MAX_TOKENS") is not None else OPENAI_MAX_TOKENS
+    if os.getenv("LLM_TEMPERATURE") is None:
+        LLM_TEMPERATURE = OPENAI_TEMPERATURE
+    LLM_MAX_RETRIES = LLM_MAX_RETRIES if os.getenv("LLM_MAX_RETRIES") is not None else OPENAI_MAX_RETRIES
+    LLM_INPUT_PRICE_PER_M = LLM_INPUT_PRICE_PER_M or OPENAI_INPUT_PRICE_PER_M
+    LLM_OUTPUT_PRICE_PER_M = LLM_OUTPUT_PRICE_PER_M or OPENAI_OUTPUT_PRICE_PER_M
+elif LLM_PROVIDER == "deepseek":
+    LLM_API_KEY = LLM_API_KEY or DEEPSEEK_API_KEY
+    LLM_MODEL = LLM_MODEL or DEEPSEEK_MODEL
+    LLM_BASE_URL = LLM_BASE_URL or DEEPSEEK_BASE_URL
+    if os.getenv("LLM_TIMEOUT") is None:
+        LLM_TIMEOUT = DEEPSEEK_TIMEOUT
+    if os.getenv("LLM_MAX_TOKENS") is None:
+        LLM_MAX_TOKENS = DEEPSEEK_MAX_TOKENS
+    if os.getenv("LLM_TEMPERATURE") is None:
+        LLM_TEMPERATURE = DEEPSEEK_TEMPERATURE
+    if os.getenv("LLM_MAX_RETRIES") is None:
+        LLM_MAX_RETRIES = DEEPSEEK_MAX_RETRIES
+    LLM_INPUT_PRICE_PER_M = LLM_INPUT_PRICE_PER_M or DEEPSEEK_INPUT_PRICE_PER_M
+    LLM_OUTPUT_PRICE_PER_M = LLM_OUTPUT_PRICE_PER_M or DEEPSEEK_OUTPUT_PRICE_PER_M
+else:
+    raise ValueError(
+        f"不支持的 LLM_PROVIDER: {LLM_PROVIDER}（可选 deepseek / openai）"
+    )
 
 # ---------------- 新闻源 ----------------
 NEWS_RSS_FEEDS: List[str] = _env_list(
@@ -210,8 +269,10 @@ REPORT_ENABLED = _env_bool("REPORT_ENABLED", True)
 def validate() -> None:
     """检查必需配置，缺失时抛错。"""
     missing = []
-    if not DEEPSEEK_API_KEY:
-        missing.append("DEEPSEEK_API_KEY")
+    if not LLM_API_KEY:
+        missing.append(
+            "LLM_API_KEY 或 " + ("OPENAI_API_KEY" if LLM_PROVIDER == "openai" else "DEEPSEEK_API_KEY")
+        )
     if not BINANCE_API_KEY:
         missing.append("BINANCE_API_KEY")
     if not BINANCE_API_SECRET:

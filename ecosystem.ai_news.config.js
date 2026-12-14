@@ -22,7 +22,10 @@ module.exports = {
 
         // ===== 交易记录与报告 =====
         REPORT_ENABLED: '1',
-        // ===== LLM（必需） =====
+        // ===== LLM（密钥只放 .env） =====
+        LLM_PROVIDER: 'deepseek',
+        OPENAI_MODEL: 'gpt-4o-mini',
+        OPENAI_BASE_URL: 'https://api.openai.com/v1',
         DEEPSEEK_MODEL: 'deepseek-chat',
         DEEPSEEK_BASE_URL: 'https://api.deepseek.com',
         DEEPSEEK_TEMPERATURE: '0.2',

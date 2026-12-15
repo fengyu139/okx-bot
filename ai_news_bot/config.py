@@ -199,6 +199,9 @@ BINANCE_API_SECRET = _env_str("BINANCE_API_SECRET")
 BINANCE_TESTNET = _env_bool("BINANCE_TESTNET", False)
 AI_LEVERAGE = _env_int("AI_LEVERAGE", 10)
 AI_MAX_CONCURRENT_POSITIONS = _env_int("AI_MAX_CONCURRENT_POSITIONS", 3)
+# 最后一仓（占满可用余额）的保证金缓冲系数。
+# 100% 会把可用余额全部用掉，交易所因手续费/浮动亏损再报 -2019，故留 5% 缓冲。
+AI_LAST_POSITION_MARGIN_RATIO = _env_float("AI_LAST_POSITION_MARGIN_RATIO", 0.95)
 AI_MIN_CONFIDENCE = _env_float("AI_MIN_CONFIDENCE", 0.6)
 # 宏观驱动信号的独立置信度门槛（比个股更严：宏观消息噪音大、传导有时滞）
 AI_MACRO_MIN_CONFIDENCE = _env_float("AI_MACRO_MIN_CONFIDENCE", 0.7)

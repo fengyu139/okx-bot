@@ -132,9 +132,13 @@ class RiskManager:
             return RiskDecision(False, "账户可用余额为 0")
 
         # 可用余额按剩余持仓名额均分，不再按置信度调整金额。
-        # 最多三仓时：空仓用 1/3，已有一仓用 1/2，已有两仓用全部。
+        # 最多三仓时：空仓用 1/3，已有一仓用 1/2，已有两仓用全部（留 5% 缓冲）。
         remaining_slots = config.AI_MAX_CONCURRENT_POSITIONS - len(self.state.positions)
         ratio = 1.0 / remaining_slots
+        if remaining_slots == 1:
+            # 最后一仓会占满可用余额，必须预留手续费与浮动亏损的空间，
+            # 否则币安会以 -2019 Margin is insufficient 拒绝下单。
+            ratio *= config.AI_LAST_POSITION_MARGIN_RATIO
 
         return RiskDecision(True, "风控通过", ratio)
 

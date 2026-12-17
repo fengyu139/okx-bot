@@ -234,6 +234,13 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG_FILE_PATH = os.path.join(PROJECT_ROOT, "logs", "ai-news-bot.log")
 STATE_FILE_PATH = os.path.join(PROJECT_ROOT, "states", "ai_news_state.json")
 
+# ---------------- MongoDB 存储 ----------------
+# 配置了 MONGODB_URI 则优先用 MongoDB 保存状态与交易流水；
+# 连接失败时自动降级为本地文件（STATE_FILE_PATH / TRADE_LOG_PATH），程序不中断。
+MONGODB_URI = _env_str("MONGODB_URI")
+MONGODB_DB = _env_str("MONGODB_DB", "ai-news")
+MONGODB_TIMEOUT_MS = _env_int("MONGODB_TIMEOUT_MS", 5000)
+
 # ---------------- 行情验证（硬性拦截） ----------------
 # 成交量比下限：最近 15m 量 / 前 20 根均量。低于则视为缩量，流动性不足拒绝开仓
 MARKET_MIN_VOLUME_RATIO = _env_float("MARKET_MIN_VOLUME_RATIO", 0.5)

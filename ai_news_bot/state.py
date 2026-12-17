@@ -136,12 +136,26 @@ class BotState:
 class StateStore:
     """负责状态的读写与落盘。"""
 
-    def __init__(self, path: str = STATE_FILE_PATH):
+    def __init__(self, path: str = STATE_FILE_PATH, backend=None):
         self.path = path
+        # MongoDB 后端（可选）：可用时优先读写数据库，否则落本地文件
+        self.backend = backend
         self.state = self.load()
 
     def load(self) -> BotState:
-        """从磁盘加载状态，文件不存在或损坏时返回空状态。"""
+        """加载状态：MongoDB 优先，否则读取本地文件。
+
+        文件不存在或损坏时返回空状态。
+        """
+        if self.backend is not None and getattr(self.backend, "enabled", False):
+            data = self.backend.load_state()
+            if data:
+                try:
+                    return BotState.from_dict(data)
+                except Exception as e:
+                    log(f"MongoDB 状态解析失败，回退本地文件: {e}")
+            else:
+                return BotState()
         try:
             if os.path.exists(self.path):
                 with open(self.path, "r", encoding="utf-8") as f:
@@ -151,7 +165,11 @@ class StateStore:
         return BotState()
 
     def save(self):
-        """原子化写入状态文件，避免进程中断导致文件损坏。"""
+        """保存状态：MongoDB 优先，失败则原子写入本地文件。"""
+        data = self.state.to_dict()
+        if self.backend is not None and getattr(self.backend, "enabled", False):
+            if self.backend.save_state(data):
+                return
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             tmp_path = self.path + ".tmp"

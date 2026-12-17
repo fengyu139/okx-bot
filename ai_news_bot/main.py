@@ -45,6 +45,7 @@ from ai_news_bot.market_data import MarketDataService
 from ai_news_bot.news_source import NewsFetcher, NewsItem
 from ai_news_bot.risk import RiskManager
 from ai_news_bot.state import Position, StateStore
+from ai_news_bot.storage import MongoBackend
 from ai_news_bot.trade_log import TradeLogger, refresh_report
 from ai_news_bot.trader import AlgoQueryError, PositionQueryError, Trader
 from ai_news_bot.universe import Universe
@@ -74,9 +75,11 @@ class NewsTradingBot:
         self.announcement = AnnouncementFetcher()
         self.market_data: Optional[MarketDataService] = None
         self.llm: Optional[DeepSeekClient] = None
-        self.store = StateStore()
+        # 统一存储后端：MongoDB 可用则用数据库，否则自动降级本地文件
+        self.storage = MongoBackend()
+        self.store = StateStore(backend=self.storage)
         self.risk = RiskManager(self.store)
-        self.trade_log = TradeLogger()
+        self.trade_log = TradeLogger(storage=self.storage)
 
     # ---------------- 初始化 ----------------
     def init(self):

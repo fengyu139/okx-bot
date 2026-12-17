@@ -30,15 +30,25 @@ EVENT_INFO = "info"
 
 
 class TradeLogger:
-    """交易流水记录器。"""
+    """交易流水记录器。MongoDB 优先，不可用时写本地 JSONL。"""
 
-    def __init__(self, path: Optional[str] = None):
+    # MongoDB 模式启动时最多载入的历史流水条数，避免内存膨胀
+    MONGO_LOAD_LIMIT = 3000
+
+    def __init__(self, path: Optional[str] = None, storage=None):
         self.path = path or config.TRADE_LOG_PATH
+        # MongoDB 后端（可选）
+        self.storage = storage
         self.records: List[Dict[str, Any]] = []
         self._load_existing()
 
     def _load_existing(self):
-        """载入已有流水，供 HTML 报告使用。"""
+        """载入已有流水，供 HTML 报告使用。MongoDB 优先。"""
+        if self.storage is not None and getattr(self.storage, "enabled", False):
+            docs = self.storage.load_logs(limit=self.MONGO_LOAD_LIMIT)
+            if docs is not None:
+                self.records.extend(docs)
+                return
         try:
             if os.path.exists(self.path):
                 with open(self.path, "r", encoding="utf-8") as f:
@@ -70,6 +80,10 @@ class TradeLogger:
         if data:
             entry["data"] = data
         self.records.append(entry)
+        # MongoDB 优先；不可用或写入失败时落本地 JSONL
+        if self.storage is not None and getattr(self.storage, "enabled", False):
+            if self.storage.append_log(entry):
+                return entry
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             with open(self.path, "a", encoding="utf-8") as f:
@@ -186,6 +200,35 @@ def _fmt_num(value: Any, digits: int = 2, suffix: str = "") -> str:
         return "-"
 
 
+def _local_tz():
+    """本机时区（跟随服务器系统设置）。"""
+    return datetime.now().astimezone().tzinfo
+
+
+def _fmt_ts(value: Any, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+    """把 ISO 时间（通常为 UTC）转成本地时间显示；无法解析时原样截断返回。"""
+    text = str(value or "")
+    if not text:
+        return "-"
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_local_tz()).strftime(fmt)
+    except (TypeError, ValueError):
+        return text[:19].replace("T", " ")
+
+
+def _tz_label() -> str:
+    """当前本地时区名称，如 CST / UTC+08:00。"""
+    local = datetime.now().astimezone()
+    name = local.tzname() or ""
+    offset = local.strftime("%z")
+    if offset:
+        offset = f"UTC{offset[:3]}:{offset[3:]}"
+    return f"{name} {offset}".strip() or "本地时间"
+
+
 def build_html_report(
     records: List[Dict[str, Any]],
     state,
@@ -197,7 +240,7 @@ def build_html_report(
     包含：概览统计、当前持仓表、交易流水明细。
     """
     path = output_path or config.REPORT_PATH
-    now = datetime.now(timezone.utc)
+    now = datetime.now().astimezone()
 
     # ---- 统计 ----
     opens = [r for r in records if r.get("event") == EVENT_OPEN]
@@ -248,19 +291,19 @@ def build_html_report(
         for sym, p in positions.items():
             side_label = "多" if p.side == "long" else "空"
             pos_rows.append(
-                f"<tr><td><b>{_esc(sym)}</b></td><td>{side_label}</td>"
-                f"<td>{_fmt_num(p.entry_price, 4)}</td>"
-                f"<td>{_fmt_num(p.quantity, 5)}</td>"
-                f"<td>{_fmt_num(p.ai_stop_price, 4)}</td>"
-                f"<td>{_fmt_num(p.ai_tp_price, 4)}</td>"
-                f"<td>{_fmt_num(p.confidence, 2)}</td>"
-                f"<td>{_esc(p.open_time[:19].replace('T', ' '))}</td>"
-                f"<td class='reason'>{_esc(p.reasoning[:80])}</td></tr>"
+                f"<tr><td data-label='币种'><b>{_esc(sym)}</b></td><td data-label='方向'>{side_label}</td>"
+                f"<td data-label='入场价'>{_fmt_num(p.entry_price, 4)}</td>"
+                f"<td data-label='数量'>{_fmt_num(p.quantity, 5)}</td>"
+                f"<td data-label='止损价'>{_fmt_num(p.ai_stop_price, 4)}</td>"
+                f"<td data-label='止盈价'>{_fmt_num(p.ai_tp_price, 4)}</td>"
+                f"<td data-label='置信度'>{_fmt_num(p.confidence, 2)}</td>"
+                f"<td data-label='开仓时间' class='ts'>{_esc(_fmt_ts(p.open_time))}</td>"
+                f"<td data-label='依据' class='reason'>{_esc((p.reasoning or '')[:80])}</td></tr>"
             )
         positions_html = (
-            "<table><thead><tr><th>币种</th><th>方向</th><th>入场价</th><th>数量</th>"
+            "<div class='table-wrap'><table><thead><tr><th>币种</th><th>方向</th><th>入场价</th><th>数量</th>"
             "<th>止损价</th><th>止盈价</th><th>置信度</th><th>开仓时间</th><th>依据</th>"
-            "</tr></thead><tbody>" + "".join(pos_rows) + "</tbody></table>"
+            "</tr></thead><tbody>" + "".join(pos_rows) + "</tbody></table></div>"
         )
     else:
         positions_html = '<div class="empty">当前无持仓</div>'
@@ -292,16 +335,16 @@ def build_html_report(
                 f"{detail} | 操作={data.get('action', '-')} "
                 f"错误={data.get('error', '-')}"
             )
-        ts = str(r.get("ts", ""))[:19].replace("T", " ")
+        ts = _fmt_ts(r.get("ts"))
         rows.append(
-            f"<tr><td class='ts'>{_esc(ts)}</td>"
-            f"<td><span class='tag' style='background:{color}'>{_esc(label)}</span></td>"
-            f"<td>{_esc(r.get('symbol', '-'))}</td>"
-            f"<td class='reason'>{_esc(detail)}</td></tr>"
+            f"<tr><td data-label='时间' class='ts'>{_esc(ts)}</td>"
+            f"<td data-label='类型'><span class='tag' style='background:{color}'>{_esc(label)}</span></td>"
+            f"<td data-label='币种'>{_esc(r.get('symbol', '-'))}</td>"
+            f"<td data-label='详情' class='reason'>{_esc(detail)}</td></tr>"
         )
     flow_html = (
-        "<table><thead><tr><th>时间</th><th>类型</th><th>币种</th><th>详情</th>"
-        "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+        "<div class='table-wrap'><table><thead><tr><th>时间</th><th>类型</th><th>币种</th><th>详情</th>"
+        "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>"
     )
     if not rows:
         flow_html = '<div class="empty">暂无记录</div>'
@@ -321,18 +364,18 @@ def build_html_report(
             drv = d.get("driver", "unknown")
             by_driver[drv] = by_driver.get(drv, 0) + 1
         for t, c in sorted(by_type.items(), key=lambda x: -x[1]):
-            quality_rows.append(f"<tr><td>消息类型: {_esc(t)}</td><td>{c} 次</td></tr>")
+            quality_rows.append(f"<tr><td data-label='维度'>消息类型: {_esc(t)}</td><td data-label='次数'>{c} 次</td></tr>")
         for a, c in sorted(by_action.items(), key=lambda x: -x[1]):
-            quality_rows.append(f"<tr><td>动作: {_esc(a)}</td><td>{c} 次</td></tr>")
+            quality_rows.append(f"<tr><td data-label='维度'>动作: {_esc(a)}</td><td data-label='次数'>{c} 次</td></tr>")
         for drv, c in sorted(by_driver.items(), key=lambda x: -x[1]):
             label = {"macro": "宏观驱动", "sector": "板块驱动", "idiosyncratic": "个体驱动"}.get(
                 drv, drv
             )
-            quality_rows.append(f"<tr><td>驱动类型: {_esc(label)}</td><td>{c} 次</td></tr>")
+            quality_rows.append(f"<tr><td data-label='维度'>驱动类型: {_esc(label)}</td><td data-label='次数'>{c} 次</td></tr>")
     quality_html = (
-        "<table><thead><tr><th>维度</th><th>次数</th></tr></thead><tbody>"
+        "<div class='table-wrap'><table><thead><tr><th>维度</th><th>次数</th></tr></thead><tbody>"
         + "".join(quality_rows)
-        + "</tbody></table>"
+        + "</tbody></table></div>"
         if quality_rows
         else '<div class="empty">暂无信号</div>'
     )
@@ -346,31 +389,64 @@ def build_html_report(
 <style>
   * {{ box-sizing: border-box; }}
   body {{
-    margin: 0; padding: 24px;
+    margin: 0; padding: 1.5rem;
     font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
     background: #0f172a; color: #e2e8f0; line-height: 1.5;
+    -webkit-text-size-adjust: 100%;
   }}
-  h1 {{ font-size: 20px; margin: 0 0 4px; }}
-  .sub {{ color: #94a3b8; font-size: 13px; margin-bottom: 20px; }}
-  .cards {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(155px, 1fr)); gap: 12px; margin-bottom: 24px; }}
-  .card {{ background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 12px 14px; }}
-  .card-label {{ font-size: 12px; color: #94a3b8; margin-bottom: 4px; }}
-  .card-value {{ font-size: 20px; font-weight: 600; }}
-  .card-unit {{ font-size: 12px; color: #94a3b8; margin-left: 3px; font-weight: 400; }}
-  h2 {{ font-size: 15px; margin: 24px 0 10px; color: #cbd5e1; }}
-  table {{ width: 100%; border-collapse: collapse; background: #1e293b; border-radius: 8px; overflow: hidden; font-size: 13px; }}
-  th, td {{ padding: 8px 10px; text-align: left; border-bottom: 1px solid #334155; }}
-  th {{ background: #263449; color: #94a3b8; font-weight: 500; font-size: 12px; }}
+  h1 {{ font-size: 1.25rem; margin: 0 0 0.25rem; }}
+  .sub {{ color: #94a3b8; font-size: 0.8125rem; margin-bottom: 1.25rem; word-break: break-word; }}
+  .cards {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr)); gap: 0.75rem; margin-bottom: 1.5rem; }}
+  .card {{ background: #1e293b; border: 0.0625rem solid #334155; border-radius: 0.5rem; padding: 0.75rem 0.875rem; }}
+  .card-label {{ font-size: 0.75rem; color: #94a3b8; margin-bottom: 0.25rem; }}
+  .card-value {{ font-size: 1.25rem; font-weight: 600; }}
+  .card-unit {{ font-size: 0.75rem; color: #94a3b8; margin-left: 0.1875rem; font-weight: 400; }}
+  h2 {{ font-size: 0.9375rem; margin: 1.5rem 0 0.625rem; color: #cbd5e1; }}
+  .table-wrap {{ overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 0.5rem; }}
+  table {{ width: 100%; border-collapse: collapse; background: #1e293b; font-size: 0.8125rem; }}
+  th, td {{ padding: 0.5rem 0.625rem; text-align: left; border-bottom: 0.0625rem solid #334155; }}
+  th {{ background: #263449; color: #94a3b8; font-weight: 500; font-size: 0.75rem; white-space: nowrap; }}
   tr:last-child td {{ border-bottom: none; }}
-  .tag {{ display: inline-block; padding: 1px 8px; border-radius: 4px; color: #fff; font-size: 11px; }}
+  .tag {{ display: inline-block; padding: 0.0625rem 0.5rem; border-radius: 0.25rem; color: #fff; font-size: 0.6875rem; white-space: nowrap; }}
   .ts {{ color: #64748b; white-space: nowrap; font-variant-numeric: tabular-nums; }}
-  .reason {{ color: #94a3b8; max-width: 520px; }}
-  .empty {{ background: #1e293b; border: 1px dashed #334155; border-radius: 8px; padding: 20px; color: #64748b; text-align: center; }}
+  .reason {{ color: #94a3b8; max-width: 32.5rem; word-break: break-word; }}
+  .empty {{ background: #1e293b; border: 0.0625rem dashed #334155; border-radius: 0.5rem; padding: 1.25rem; color: #64748b; text-align: center; }}
+
+  /* 手机端：表格改为卡片式，避免横向滚动 */
+  @media (max-width: 40rem) {{
+    body {{ padding: 0.875rem; }}
+    h1 {{ font-size: 1.125rem; }}
+    .cards {{ grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; }}
+    .card {{ padding: 0.625rem 0.75rem; }}
+    .card-value {{ font-size: 1.0625rem; }}
+    .table-wrap {{ overflow-x: visible; }}
+    table, thead, tbody, tr, td {{ display: block; width: 100%; }}
+    thead {{ display: none; }}
+    table {{ background: transparent; }}
+    tr {{
+      background: #1e293b; border: 0.0625rem solid #334155;
+      border-radius: 0.5rem; margin-bottom: 0.625rem; padding: 0.25rem 0;
+    }}
+    tr:last-child {{ margin-bottom: 0; }}
+    td {{
+      border-bottom: 0.0625rem solid #263449;
+      display: flex; gap: 0.75rem; align-items: flex-start;
+      padding: 0.4375rem 0.75rem;
+    }}
+    td:last-child {{ border-bottom: none; }}
+    td::before {{
+      content: attr(data-label);
+      flex: 0 0 4.5rem; color: #94a3b8; font-size: 0.75rem;
+      line-height: 1.6;
+    }}
+    td.reason {{ max-width: none; }}
+    .ts {{ white-space: normal; }}
+  }}
 </style>
 </head>
 <body>
 <h1>AI 新闻驱动交易机器人 · 监控报告</h1>
-<div class="sub">生成时间 {_esc(now.strftime('%Y-%m-%d %H:%M:%S'))} UTC · 模式 {_esc('测试网' if config.BINANCE_TESTNET else '实盘')} · 模型 {_esc(config.LLM_PROVIDER)}/{_esc(config.LLM_MODEL)}</div>
+<div class="sub">生成时间 {_esc(now.strftime('%Y-%m-%d %H:%M:%S'))} {_esc(_tz_label())} · 模式 {_esc('测试网' if config.BINANCE_TESTNET else '实盘')} · 模型 {_esc(config.LLM_PROVIDER)}/{_esc(config.LLM_MODEL)}</div>
 
 <div class="cards">{cards_html}</div>
 

@@ -50,6 +50,19 @@ from ai_news_bot.trader import AlgoQueryError, PositionQueryError, Trader
 from ai_news_bot.universe import Universe
 
 
+def _parse_iso(value: Optional[str]) -> Optional[datetime]:
+    """解析 ISO 时间字符串为带时区的 datetime，失败返回 None。"""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except (TypeError, ValueError):
+        return None
+
+
 class NewsTradingBot:
     """AI 新闻驱动交易机器人主控。"""
 
@@ -200,10 +213,47 @@ class NewsTradingBot:
 
             self.try_open_position(symbol, signal)
 
+    def maybe_reverse_after_tp(self, signal: AISignal):
+        """同一币种 N 小时内止盈平仓过，则把本次信号方向反过来。
+
+        每个止盈事件只生效一次：若止盈之后已经又开过仓
+        （last_trade_time 晚于止盈时间），说明已反手过，不再翻转。
+        """
+        if not config.AI_TP_REVERSE_ENABLED:
+            return
+        record = self.store.state.last_tp_close.get(signal.symbol)
+        if not record:
+            return
+
+        tp_time = _parse_iso(record.get("time"))
+        if tp_time is None:
+            return
+        now = datetime.now(timezone.utc)
+        hours = (now - tp_time).total_seconds() / 3600
+        if hours > config.AI_TP_REVERSE_HOURS:
+            return
+
+        last_trade = _parse_iso(self.store.state.last_trade_time.get(signal.symbol))
+        if last_trade is not None and last_trade >= tp_time:
+            return
+
+        if signal.action not in ("LONG", "SHORT"):
+            return
+        original = signal.action
+        signal.action = "SHORT" if original == "LONG" else "LONG"
+        log(
+            f"[{signal.symbol}] 止盈后反手：上次止盈仓位={record.get('side')} "
+            f"({hours:.1f} 小时前)，信号方向 {original} -> {signal.action}"
+        )
+
     def try_open_position(self, symbol: str, signal: AISignal):
         """风控 + 行情验证通过后开仓并挂止盈止损。"""
         if self.trader is None or self.risk is None:
             return
+
+        # 止盈后反手：必须在风控/行情验证/止盈止损计算之前完成，
+        # 保证后续全部按反手后的方向执行
+        self.maybe_reverse_after_tp(signal)
 
         balance = self.trader.get_balance()
         decision = self.risk.check_open(signal, balance)
@@ -275,24 +325,31 @@ class NewsTradingBot:
             pos_side, entry_price, signal.take_profit_pct, signal.stop_loss_pct, symbol
         )
 
-        # 交易所端保护单（优先）；失败则降级为本地监控
+        # 止盈止损执行方式：
+        # - local（默认）：不挂交易所条件单，由程序按标记价格监控后手动市价平仓，
+        #   这样平仓成交价、盈亏都能完整写入流水与统计。
+        # - exchange：挂交易所 STOP_MARKET / TAKE_PROFIT_MARKET 条件单，
+        #   条件单成交后本地不会记录盈亏。
         close_side = "SELL" if pos_side == "long" else "BUY"
-        sl_id = self.trader.place_stop_loss(symbol, close_side, stop_price, qty, pos_side)
-        if sl_id is None:
-            self.trade_log.record_order_failed(
-                symbol,
-                "挂止损单",
-                self.trader.last_error or "未知错误",
-                {"stop_price": stop_price, "quantity": qty, "degraded": "本地监控"},
-            )
-        tp_id = self.trader.place_take_profit(symbol, close_side, tp_price, qty, pos_side)
-        if tp_id is None:
-            self.trade_log.record_order_failed(
-                symbol,
-                "挂止盈单",
-                self.trader.last_error or "未知错误",
-                {"take_profit_price": tp_price, "quantity": qty, "degraded": "本地监控"},
-            )
+        sl_id = None
+        tp_id = None
+        if config.TPSL_MODE == "exchange":
+            sl_id = self.trader.place_stop_loss(symbol, close_side, stop_price, qty, pos_side)
+            if sl_id is None:
+                self.trade_log.record_order_failed(
+                    symbol,
+                    "挂止损单",
+                    self.trader.last_error or "未知错误",
+                    {"stop_price": stop_price, "quantity": qty, "degraded": "本地监控"},
+                )
+            tp_id = self.trader.place_take_profit(symbol, close_side, tp_price, qty, pos_side)
+            if tp_id is None:
+                self.trade_log.record_order_failed(
+                    symbol,
+                    "挂止盈单",
+                    self.trader.last_error or "未知错误",
+                    {"take_profit_price": tp_price, "quantity": qty, "degraded": "本地监控"},
+                )
 
         position = Position(
             symbol=symbol,
@@ -309,7 +366,7 @@ class NewsTradingBot:
             tp_order_id=tp_id,
             ai_holding_hours=signal.holding_hours,
         )
-        # 未挂上交易所端保护单时，记录本地监控价位
+        # 本地监控价位：local 模式必填；exchange 模式仅在挂单失败时降级使用
         if sl_id is None:
             position.local_stop_price = stop_price
         if tp_id is None:
@@ -321,7 +378,7 @@ class NewsTradingBot:
         self.risk.record_open(symbol)
         log(
             f"✅ [{symbol}] 持仓建立 | 入场价={entry_price} 止损={stop_price} 止盈={tp_price} "
-            f"| 保护单: {'交易所端' if sl_id and tp_id else '本地降级监控'}"
+            f"| 止盈止损: {'交易所条件单' if sl_id and tp_id else '本地监控 + 手动平仓'}"
         )
         self.trade_log.record_open(
             symbol,
@@ -407,6 +464,19 @@ class NewsTradingBot:
                 existing.quantity = qty
                 if entry > 0:
                     existing.entry_price = entry
+                # local 模式必须保证有本地监控价位，否则止盈止损失效
+                if config.TPSL_MODE != "exchange":
+                    # 清掉旧的交易所条件单，避免它在本地监控之前成交、
+                    # 导致平仓价与盈亏无法记录
+                    if existing.sl_order_id or existing.tp_order_id:
+                        log(f"[{sym}] local 模式：撤销旧交易所条件单，改为本地监控")
+                        self.trader.cancel_all_algo_orders(sym)
+                        existing.sl_order_id = None
+                        existing.tp_order_id = None
+                    if not existing.local_stop_price:
+                        existing.local_stop_price = existing.ai_stop_price
+                    if not existing.local_tp_price:
+                        existing.local_tp_price = existing.ai_tp_price
                 continue
 
             # 本地缺失：补录。开仓时间尽量取交易所更新时间，还原大致持仓时长
@@ -433,12 +503,14 @@ class NewsTradingBot:
                 reasoning="交易所对账补录（本地状态缺失，以实际持仓为准）",
                 ai_stop_price=stop_price,
                 ai_tp_price=tp_price,
+                local_stop_price=stop_price,
+                local_tp_price=tp_price,
                 ai_holding_hours=config.AI_MAX_HOLD_HOURS,
             )
             self.store.add_position(adopted)
             log(
                 f"🔁 [{sym}] 对账补录实际持仓: {side} qty={qty} entry={entry} "
-                f"止损={stop_price} 止盈={tp_price}（下一轮挂保护单）"
+                f"止损={stop_price} 止盈={tp_price}（本地下轮起监控）"
             )
             self.trade_log.record(
                 "info",
@@ -498,12 +570,15 @@ class NewsTradingBot:
         if mark_price <= 0:
             return
 
-        # 1. 检查交易所端保护单是否还在
-        self.ensure_protection_orders(pos, actual, current_qty)
+        # 1. 保护单检查：exchange 模式才维护交易所条件单；
+        #    local 模式按标记价格本地监控，触发后手动市价平仓（可完整记录盈亏）
+        if config.TPSL_MODE == "exchange":
+            self.ensure_protection_orders(pos, actual, current_qty)
 
-        # 2. 本地降级模式：手动检查止盈止损
+        # 2. 本地监控止盈止损（local 模式为唯一执行方式）
         if pos.local_stop_price or pos.local_tp_price:
-            self.check_local_tpsl(pos, current_qty, mark_price)
+            if self.check_local_tpsl(pos, current_qty, mark_price):
+                return
 
         # 3. 超时强平
         open_time = pos.open_time
@@ -529,7 +604,7 @@ class NewsTradingBot:
         self.maybe_recheck_with_ai(pos, news_by_symbol, current_qty, mark_price, entry_price)
 
     def ensure_protection_orders(self, pos: Position, actual: Dict, qty: float):
-        """确保止盈止损保护单仍然存在，不存在则重新挂上。"""
+        """确保止盈止损保护单仍然存在，不存在则重新挂上（仅 exchange 模式使用）。"""
         try:
             open_algo = self.trader.get_open_algo_orders(pos.symbol)
         except AlgoQueryError:
@@ -600,26 +675,30 @@ class NewsTradingBot:
                     {"take_profit_price": pos.ai_tp_price, "quantity": qty},
                 )
 
-    def check_local_tpsl(self, pos: Position, qty: float, mark_price: float):
-        """本地降级模式下的止盈止损检查。"""
+    def check_local_tpsl(self, pos: Position, qty: float, mark_price: float) -> bool:
+        """按标记价格检查止盈止损，触发则手动市价平仓。
+
+        返回 True 表示已触发平仓（调用方应结束本轮该仓位处理）。
+        """
         if pos.side == "long":
             if pos.local_stop_price and mark_price <= pos.local_stop_price:
                 log(f"🛑 [{pos.symbol}] 本地止损触发: {mark_price} <= {pos.local_stop_price}")
                 self.close_position(pos, qty, reason="止损", was_stop_loss=True)
-                return
+                return True
             if pos.local_tp_price and mark_price >= pos.local_tp_price:
                 log(f"🎯 [{pos.symbol}] 本地止盈触发: {mark_price} >= {pos.local_tp_price}")
                 self.close_position(pos, qty, reason="止盈")
-                return
+                return True
         else:
             if pos.local_stop_price and mark_price >= pos.local_stop_price:
                 log(f"🛑 [{pos.symbol}] 本地止损触发: {mark_price} >= {pos.local_stop_price}")
                 self.close_position(pos, qty, reason="止损", was_stop_loss=True)
-                return
+                return True
             if pos.local_tp_price and mark_price <= pos.local_tp_price:
                 log(f"🎯 [{pos.symbol}] 本地止盈触发: {mark_price} <= {pos.local_tp_price}")
                 self.close_position(pos, qty, reason="止盈")
-                return
+                return True
+        return False
 
     def maybe_recheck_with_ai(
         self,
@@ -777,6 +856,17 @@ class NewsTradingBot:
         else:
             self.risk.record_close(pos.symbol, 0.0, was_stop_loss=was_stop_loss)
             log(f"📤 [{pos.symbol}] 平仓完成（{reason}）")
+
+        # 止盈平仓记录：供「止盈后反手」在 N 小时内翻转下次开仓方向
+        if reason == "止盈":
+            self.store.state.last_tp_close[pos.symbol] = {
+                "side": pos.side,
+                "time": datetime.now(timezone.utc).isoformat(),
+            }
+            log(
+                f"[{pos.symbol}] 已记录止盈平仓（{pos.side}），"
+                f"{config.AI_TP_REVERSE_HOURS} 小时内的下次开仓将反向"
+            )
 
         self.trade_log.record_close(
             pos.symbol,

@@ -80,6 +80,9 @@ class BotState:
     last_trade_time: Dict[str, str] = field(default_factory=dict)
     # 每个币种止损后的冷却截止时间（ISO）
     cooldown_until: Dict[str, str] = field(default_factory=dict)
+    # 每个币种最近一次止盈平仓：{"side": "long|short", "time": ISO}
+    # 用于「止盈后反手」：下次开仓强制反向上次止盈仓位的方向
+    last_tp_close: Dict[str, Dict] = field(default_factory=dict)
     daily: DailyStats = field(default_factory=DailyStats)
     # AI 调用累计统计
     ai_call_count: int = 0
@@ -95,6 +98,7 @@ class BotState:
             "processed_news": list(self.processed_news),
             "last_trade_time": dict(self.last_trade_time),
             "cooldown_until": dict(self.cooldown_until),
+            "last_tp_close": {k: dict(v) for k, v in self.last_tp_close.items()},
             "daily": self.daily.to_dict(),
             "ai_call_count": self.ai_call_count,
             "ai_input_tokens": self.ai_input_tokens,
@@ -114,6 +118,9 @@ class BotState:
         state.processed_news = list(d.get("processed_news") or [])
         state.last_trade_time = dict(d.get("last_trade_time") or {})
         state.cooldown_until = dict(d.get("cooldown_until") or {})
+        state.last_tp_close = {
+            k: dict(v) for k, v in (d.get("last_tp_close") or {}).items() if isinstance(v, dict)
+        }
         try:
             state.daily = DailyStats.from_dict(d.get("daily") or {})
         except Exception:

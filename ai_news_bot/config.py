@@ -211,6 +211,9 @@ AI_MAX_HOLD_HOURS = _env_int("AI_MAX_HOLD_HOURS", 72)
 AI_MIN_TRADE_INTERVAL_MIN = _env_int("AI_MIN_TRADE_INTERVAL_MIN", 30)
 AI_COOLDOWN_AFTER_LOSS_MIN = _env_int("AI_COOLDOWN_AFTER_LOSS_MIN", 60)
 AI_RECHECK_INTERVAL_MIN = _env_int("AI_RECHECK_INTERVAL_MIN", 20)
+# 止盈后反手：同一币种在 N 小时内止盈平仓过，下次开仓强制反向上次止盈仓位的方向
+AI_TP_REVERSE_ENABLED = _env_bool("AI_TP_REVERSE_ENABLED", True)
+AI_TP_REVERSE_HOURS = _env_int("AI_TP_REVERSE_HOURS", 6)
 
 # ---------------- 风控上限 ----------------
 # 单笔止盈 / 止损的合理区间（%），超出则钳制，防止 AI 给出离谱数值
@@ -247,6 +250,11 @@ MARKET_MIN_OI_CHANGE_PCT = _env_optional_float("MARKET_MIN_OI_CHANGE_PCT", None)
 MARKET_MAX_CHANGE_PCT_24H = _env_float("MARKET_MAX_CHANGE_PCT_24H", 25.0)
 # 行情验证开关：设为 0 可整体关闭硬性拦截（仅建议调试时使用）
 MARKET_VALIDATION_ENABLED = _env_bool("MARKET_VALIDATION_ENABLED", True)
+
+# 止盈止损执行方式：
+#   local（默认）—— 不挂交易所条件单，程序按标记价格监控，触发后手动市价平仓，盈亏可完整记录
+#   exchange      —— 挂交易所 STOP_MARKET / TAKE_PROFIT_MARKET 条件单（成交后本地无盈亏记录）
+TPSL_MODE = _env_str("TPSL_MODE", "local").strip().lower()
 
 # ---------------- 币安公告 ----------------
 # 是否采集币安官方公告（上币/下币/合约上线）

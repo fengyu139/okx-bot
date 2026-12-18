@@ -116,6 +116,28 @@ class MarketDataService:
             log(f"获取 {symbol} K线失败: {e}")
             return []
 
+    def get_change_pct(self, symbol: str, hours: int = 12) -> float:
+        """近 N 小时涨跌幅（%），用 1h K 线计算。
+
+        Binance K 线为【最旧 -> 最新】升序，最后一根是当前未收盘的 K 线，
+        因此取 hours+1 根，用倒数第 hours+1 根的收盘价作为 N 小时前的基准。
+        获取失败返回 0.0（视为无涨跌幅，不触发反向）。
+        """
+        try:
+            klines = self.client.futures_klines(
+                symbol=symbol, interval="1h", limit=hours + 1
+            )
+            if not klines or len(klines) < hours + 1:
+                return 0.0
+            base = float(klines[-(hours + 1)][4])
+            if base <= 0:
+                return 0.0
+            latest = float(klines[-1][4])
+            return (latest - base) / base * 100
+        except Exception as e:
+            log(f"获取 {symbol} {hours}h 涨跌幅失败: {e}")
+            return 0.0
+
     def get_funding_rate(self, symbol: str) -> float:
         """当前资金费率。"""
         try:

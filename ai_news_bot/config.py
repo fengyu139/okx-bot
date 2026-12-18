@@ -214,6 +214,10 @@ AI_RECHECK_INTERVAL_MIN = _env_int("AI_RECHECK_INTERVAL_MIN", 20)
 # 止盈后反手：同一币种在 N 小时内止盈平仓过，下次开仓强制反向上次止盈仓位的方向
 AI_TP_REVERSE_ENABLED = _env_bool("AI_TP_REVERSE_ENABLED", True)
 AI_TP_REVERSE_HOURS = _env_int("AI_TP_REVERSE_HOURS", 6)
+# 12h 涨跌幅反向：信号方向与 12h 走势一致且涨跌幅超过阈值时反向开仓
+# （例：看多但该币 12h 已涨超 6% -> 改开空）
+AI_12H_REVERSE_ENABLED = _env_bool("AI_12H_REVERSE_ENABLED", True)
+AI_12H_REVERSE_THRESHOLD_PCT = _env_float("AI_12H_REVERSE_THRESHOLD_PCT", 6.0)
 
 # ---------------- 风控上限 ----------------
 # 单笔止盈 / 止损的合理区间（%），超出则钳制，防止 AI 给出离谱数值

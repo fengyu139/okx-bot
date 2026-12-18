@@ -249,6 +249,39 @@ class NewsTradingBot:
             f"({hours:.1f} 小时前)，信号方向 {original} -> {signal.action}"
         )
 
+    def maybe_reverse_by_12h_change(self, signal: AISignal):
+        """12h 涨跌幅反向：顺势且已走过头时改开反向。
+
+        信号看多（LONG）但该币 12h 已涨超阈值 -> 改开空；
+        信号看空（SHORT）但 12h 已跌超阈值 -> 改开多。
+        涨跌幅不足阈值，或方向本就逆势（如大涨后看空），保持原方向。
+        """
+        if not config.AI_12H_REVERSE_ENABLED:
+            return
+        if signal.action not in ("LONG", "SHORT"):
+            return
+        if self.market_data is None:
+            return
+        change = self.market_data.get_change_pct(signal.symbol, hours=12)
+        threshold = config.AI_12H_REVERSE_THRESHOLD_PCT
+        if threshold <= 0:
+            return
+
+        reversal = ""
+        if signal.action == "LONG" and change >= threshold:
+            reversal = "SHORT"
+        elif signal.action == "SHORT" and change <= -threshold:
+            reversal = "LONG"
+        if not reversal:
+            return
+
+        original = signal.action
+        signal.action = reversal
+        log(
+            f"[{signal.symbol}] 12h 涨跌幅反手：12h={change:+.2f}% 超过 ±{threshold:.1f}%，"
+            f"信号方向 {original} -> {signal.action}"
+        )
+
     def try_open_position(self, symbol: str, signal: AISignal):
         """风控 + 行情验证通过后开仓并挂止盈止损。"""
         if self.trader is None or self.risk is None:
@@ -257,6 +290,8 @@ class NewsTradingBot:
         # 止盈后反手：必须在风控/行情验证/止盈止损计算之前完成，
         # 保证后续全部按反手后的方向执行
         self.maybe_reverse_after_tp(signal)
+        # 12h 涨跌幅反向：同样在下单前完成
+        self.maybe_reverse_by_12h_change(signal)
 
         balance = self.trader.get_balance()
         decision = self.risk.check_open(signal, balance)
